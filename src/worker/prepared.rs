@@ -33,6 +33,15 @@ use crate::{autoindex, file, fs_resolve, uri};
 
 use super::*;
 
+/// Pre-parsed HTTP/3 (and HTTP/2) representation of a `Prebuilt` response,
+/// avoiding HTTP/1.1 text serialization + reparsing and body `memcpy` on the
+/// direct H3 fast path.
+pub struct PrebuiltH3 {
+    pub status: ::http::StatusCode,
+    pub headers_no_date: ::http::HeaderMap,
+    pub body: bytes::Bytes,
+}
+
 /// A response whose headers (and, for non-HEAD, body) are built once at
 /// startup. `pick(method)` returns the correct variant: RFC 9110 §9.3.2
 /// forbids a body in responses to HEAD, so we keep a parallel body-less
@@ -40,13 +49,65 @@ use super::*;
 pub struct Prebuilt {
     pub full: &'static [u8],
     pub head: &'static [u8],
+    pub h3: Option<&'static PrebuiltH3>,
+}
+
+fn build_prebuilt_h3(full: &'static [u8]) -> Option<&'static PrebuiltH3> {
+    let hdr_end = memchr::memmem::find(full, b"\r\n\r\n")?;
+    let head_bytes = &full[..hdr_end];
+    let body_bytes = &full[hdr_end + 4..];
+    let nl = memchr::memchr(b'\n', head_bytes)?;
+    let status_line = head_bytes[..nl]
+        .strip_suffix(b"\r")
+        .unwrap_or(&head_bytes[..nl]);
+    let code: u16 = status_line
+        .get(9..12)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .and_then(|s| s.parse().ok())?;
+    let status = ::http::StatusCode::from_u16(code).ok()?;
+    let mut headers_no_date = ::http::HeaderMap::with_capacity(6);
+    let mut rest = &head_bytes[nl + 1..];
+    while !rest.is_empty() {
+        let line = match memchr::memchr(b'\n', rest) {
+            Some(i) => {
+                let l = &rest[..i];
+                rest = &rest[i + 1..];
+                l
+            }
+            None => std::mem::take(&mut rest),
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let colon = memchr::memchr(b':', line)?;
+        let raw_name = &line[..colon];
+        if raw_name.eq_ignore_ascii_case(b"date")
+            || raw_name.eq_ignore_ascii_case(b"connection")
+            || raw_name.eq_ignore_ascii_case(b"keep-alive")
+            || raw_name.eq_ignore_ascii_case(b"proxy-connection")
+            || raw_name.eq_ignore_ascii_case(b"transfer-encoding")
+            || raw_name.eq_ignore_ascii_case(b"upgrade")
+        {
+            continue;
+        }
+        let name = ::http::HeaderName::from_bytes(raw_name).ok()?;
+        let value = ::http::HeaderValue::from_bytes(line[colon + 1..].trim_ascii()).ok()?;
+        headers_no_date.append(name, value);
+    }
+    Some(crate::arena::leak(Box::new(PrebuiltH3 {
+        status,
+        headers_no_date,
+        body: bytes::Bytes::from_static(body_bytes),
+    })))
 }
 
 impl Prebuilt {
     pub(crate) fn from_built(full: Vec<u8>, head: Vec<u8>) -> Self {
         let full = crate::arena::leak(full.into_boxed_slice());
         let head = crate::arena::leak(head.into_boxed_slice());
-        Prebuilt { full, head }
+        let h3 = build_prebuilt_h3(full);
+        Prebuilt { full, head, h3 }
     }
 
     pub(crate) fn leak(status: u16, body: &str, server: &[u8]) -> Self {
@@ -372,6 +433,20 @@ impl RewriteState {
         for n in 1..=9 {
             if let Some(m) = captures.get(n) {
                 self.set_numbered_capture(n, &subject[m.start()..m.end()]);
+            }
+        }
+    }
+
+    pub(crate) fn set_numbered_from_capture_locations(
+        &mut self,
+        locs: &regex::bytes::CaptureLocations,
+        subject: &[u8],
+    ) {
+        self.clear_numbered_captures();
+        let limit = locs.len().min(10);
+        for n in 1..limit {
+            if let Some((start, end)) = locs.get(n) {
+                self.set_numbered_capture(n, &subject[start..end]);
             }
         }
     }
@@ -1824,6 +1899,9 @@ pub struct PreparedLocation {
 /// reason.
 pub struct PreparedRegexLocation {
     pub regex: regex::bytes::Regex,
+    /// `false` when nothing in this location can read `$1`…`$9`, allowing a
+    /// `RegexSet` match to skip a second `captures_read` pass altogether.
+    pub needs_captures: bool,
     /// `regex` as a member of the server's `regex_location_set`.
     pub set_pattern: String,
     pub handler: PreparedHandler,
@@ -2244,6 +2322,8 @@ pub struct PreparedListen {
     /// so a future SIGHUP reload can swap it without invalidating
     /// references handed to in-flight connections.
     pub tls: Option<Arc<crate::tls::TlsAcceptor>>,
+    /// QUIC / HTTP/3 state for `listen … quic`, or `None` for TCP / unix.
+    pub quic: Option<Arc<super::h3::PreparedQuic>>,
     /// `ssl_reject_handshake on` in a server of this address (#112): which
     /// servers reject, by index into `servers`, and the TLS default
     /// server's index (a ClientHello without a matching name is its).
@@ -2393,6 +2473,8 @@ pub struct PreparedHttp {
     /// An `error_log stderr` appears in the config: `-e` doesn't take over
     /// stderr (nginx's `log_use_stderr`; #309).
     pub uses_stderr_log: bool,
+    /// Whether `SystemTime::now()` is needed per request (`access_log` or `$time_*`/`$msec`).
+    pub uses_wall_clock: bool,
     /// `stub_status` or `$connections_*` is used: keep the counters
     /// (`stats`).
     pub stats: bool,

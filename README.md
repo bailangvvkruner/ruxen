@@ -201,6 +201,7 @@ docker run --rm -p 8080:8080 \
 
 - hand-written HTTP/1.1 parser
 - HTTP/2 for clients: `http2 on`, `listen … http2`, ALPN `h2`, cleartext HTTP/2 with prior knowledge, `http2_max_concurrent_streams`, `http2_body_preread_size`, `http2_chunk_size`
+- HTTP/3 over QUIC for clients: `listen … quic`, `http3 on|off`, ALPN `h3`, `$http3`, `http3_max_concurrent_streams`, `http3_stream_buffer_size`, `quic_retry`, `quic_gso` (`UDP_SEGMENT`), `quic_bpf` (unprivileged `SO_ATTACH_REUSEPORT_CBPF` CID steering across connection migration), `quic_host_key`, `quic_active_connection_id_limit`
 - persistent connections and nginx-style keep-alive behaviour
 - virtual hosts on multiple `listen` addresses
 - `server_name` exact, wildcard and regex matching
@@ -283,6 +284,7 @@ Currently supported:
 - OCSP stapling: `ssl_stapling`, `ssl_stapling_file`, `ssl_stapling_responder`, `ssl_stapling_verify`; responses fetched from the responder (`http://`, resolved at startup) in the background, verified, and refreshed as nginx does, one fetch for all workers
 - OCSP checks of client certificates: `ssl_ocsp on|leaf`, `ssl_ocsp_responder`, `ssl_ocsp_cache`; the status is read before the first request, and a certificate that isn't `good`, or whose status can't be read, is refused with 495 (`$ssl_client_verify` says why)
 - `ssl_session_cache` (in memory, shared by the workers, kept across a reload), `ssl_session_tickets`, `ssl_session_ticket_key` in nginx's ticket layout, `ssl_session_timeout`
+- TLS 1.3 0-RTT early data (`ssl_early_data on|off`, `$ssl_early_data`) over both TCP and QUIC, with single-use session ticket anti-replay shared across workers and kept across a reload
 - nginx-style `$ssl_*` variables
 
 ALPN offers `h2` where the server has `http2 on` (or `listen … http2`), else HTTP/1.1.
@@ -434,9 +436,8 @@ See [`DESIGN.md`](DESIGN.md) for the performance notes behind individual design 
 
 Not implemented yet (`--compat` names the ones a configuration uses):
 
-- gRPC upstreams (`grpc_pass`), and HTTP/3 (`listen … quic`, `http3` and `quic_*` are accepted and have no effect: the TCP listens serve HTTP/1.1 and HTTP/2)
+- gRPC upstreams (`grpc_pass`)
 - FastCGI, uwsgi, SCGI and memcached upstreams, the stream and mail modules, SSI, `sub_filter`, `geo`, `mirror`, charset conversion (`source_charset`, `charset_map`), and third-party modules
-- 0-RTT / TLS early data
 - persistent TLS session caches (sessions survive a reload, not a restart)
 - nginx's binary upgrade (`SIGUSR2`)
 

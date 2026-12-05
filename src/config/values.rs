@@ -185,6 +185,8 @@ struct VariableRegistry {
     stats: bool,
     /// `ruxen_metrics` appears in the config.
     metrics: bool,
+    /// `$time_iso8601`, `$time_local`, or `$msec` appears in the config.
+    wall_clock: bool,
 }
 
 /// Whether the config just parsed reads `$request_body` anywhere: if not,
@@ -237,6 +239,11 @@ pub(crate) fn note_metrics_used() {
 /// not, a body that is already in memory needs no temp file (#246).
 pub(crate) fn request_body_file_used() -> bool {
     VARIABLES.with(|v| v.borrow().request_body_file)
+}
+
+/// Whether the config just parsed reads `$time_iso8601`, `$time_local`, or `$msec`.
+pub(crate) fn wall_clock_used() -> bool {
+    VARIABLES.with(|v| v.borrow().wall_clock)
 }
 
 pub(crate) fn reset_variable_registry() {
@@ -304,7 +311,6 @@ fn is_nginx_variable(name: &str) -> bool {
         "fastcgi_path_info",
         "fastcgi_script_name",
         "gzip_ratio",
-        "http3",
         "invalid_referer",
         "memcached_key",
         "msie",
@@ -418,6 +424,7 @@ fn classify_builtin(name: &[u8]) -> Result<Option<Variable>, Error> {
         ),
         b"server_protocol" => Variable::ServerProtocol,
         b"http2" => Variable::Http2,
+        b"http3" => Variable::Http3,
         b"host" => Variable::Host,
         b"server_name" => Variable::ServerName,
         b"status" => Variable::Status,
@@ -430,6 +437,7 @@ fn classify_builtin(name: &[u8]) -> Result<Option<Variable>, Error> {
         b"ssl_ciphers" => Variable::SslCiphers,
         b"ssl_server_name" => Variable::SslServerName,
         b"ssl_session_reused" => Variable::SslSessionReused,
+        b"ssl_early_data" => Variable::SslEarlyData,
         b"ssl_session_id" => {
             SSL_SESSION_ID_USED.store(true, std::sync::atomic::Ordering::Relaxed);
             Variable::SslSessionId
@@ -500,9 +508,18 @@ fn classify_builtin(name: &[u8]) -> Result<Option<Variable>, Error> {
         b"request_length" => Variable::RequestLength,
         b"bytes_sent" => Variable::BytesSent,
         b"body_bytes_sent" => Variable::BodyBytesSent,
-        b"time_iso8601" => Variable::TimeIso8601,
-        b"time_local" => Variable::TimeLocal,
-        b"msec" => Variable::Msec,
+        b"time_iso8601" => {
+            VARIABLES.with(|v| v.borrow_mut().wall_clock = true);
+            Variable::TimeIso8601
+        }
+        b"time_local" => {
+            VARIABLES.with(|v| v.borrow_mut().wall_clock = true);
+            Variable::TimeLocal
+        }
+        b"msec" => {
+            VARIABLES.with(|v| v.borrow_mut().wall_clock = true);
+            Variable::Msec
+        }
         b"proxy_host" => Variable::ProxyHost,
         b"proxy_port" => Variable::ProxyPort,
         b"proxy_add_x_forwarded_for" => Variable::ProxyAddXForwardedFor,

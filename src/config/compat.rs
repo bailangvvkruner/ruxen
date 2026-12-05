@@ -319,40 +319,18 @@ const DIFFERS: &[(&str, Option<&str>, &str, &str)] = &[
     ),
     // The ssl_* lines the server parser takes and doesn't apply.
     (
-        "ssl_early_data",
-        Some("off"),
-        "TLS 1.3 early data is not accepted",
-        "ssl_early_data-on",
-    ),
-    (
         "ssl_conf_command",
         None,
         "OpenSSL commands are not applied, but for `Options KTLS`: ruxen's TLS is rustls",
         "ssl_conf_command",
     ),
-    ("http3", None, NO_HTTP3, "http3-and-quic"),
-    ("http3_hq", None, NO_HTTP3, "http3-and-quic"),
     (
-        "http3_max_concurrent_streams",
-        None,
-        NO_HTTP3,
+        "http3_hq",
+        Some("off"),
+        "HTTP/0.9 over QUIC (hq-interop) is not served; HTTP/3 (h3) is",
         "http3-and-quic",
     ),
-    ("http3_stream_buffer_size", None, NO_HTTP3, "http3-and-quic"),
-    (
-        "quic_active_connection_id_limit",
-        None,
-        NO_HTTP3,
-        "http3-and-quic",
-    ),
-    ("quic_bpf", None, NO_HTTP3, "http3-and-quic"),
-    ("quic_gso", None, NO_HTTP3, "http3-and-quic"),
-    ("quic_host_key", None, NO_HTTP3, "http3-and-quic"),
-    ("quic_retry", None, NO_HTTP3, "http3-and-quic"),
 ];
-
-const NO_HTTP3: &str =
-    "no HTTP/3 in ruxen: `quic` listens are ignored, the TCP listens serve HTTP/1.1 and HTTP/2";
 
 /// The guide's section for the tuning directives ruxen accepts and ignores.
 const IGNORED: &str = "ignored-tuning-directives";
@@ -394,8 +372,6 @@ const WARNING_SECTIONS: &[(&str, &str)] = &[
     ),
     ("\"alias ", "alias-and-the-trailing-slash"),
     ("variable \"$", "variables-that-are-always-empty"),
-    (QUIC_LISTEN_IGNORED, "http3-and-quic"),
-    ("no TCP listen is left", "http3-and-quic"),
 ];
 
 /// A warning's trailing ` in <file>:<line>`, split off: (text, place).

@@ -95,10 +95,17 @@ pub(crate) fn finalize_location_response(
                 && inject_location.is_none()
                 && inject_www_authenticate.is_empty()
                 && !needs_expires
-                && let Some(cached) =
-                    prebuilt_with_literal_add_headers(bytes, add_headers, status, render_ctx_base)
             {
-                return Response::Prebuilt(cached);
+                if let Some(cached) =
+                    prebuilt_with_literal_add_headers(bytes, add_headers, status, render_ctx_base)
+                {
+                    return Response::Prebuilt(cached);
+                }
+                let ctx = RenderCtx {
+                    status,
+                    ..*render_ctx_base
+                };
+                return inject_add_headers_prebuilt(bytes, add_headers, &ctx);
             }
             let mut out = if status == base_status {
                 bytes.to_vec()
@@ -509,30 +516,95 @@ fn cache_plan(
     Ok(Some(plan))
 }
 
-pub(crate) fn forward_client_headers<'a>(
-    headers_raw: &'a [u8],
-    overrides: &[(&[u8], Vec<u8>)],
-    out: &mut Vec<crate::proxy::ProxyHeader<'a>>,
+struct ProxyHdrScratch {
+    arena: Vec<u8>,
+    entries: Vec<(usize, usize, usize, usize)>,
+}
+
+impl ProxyHdrScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.arena.clear();
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, name: &[u8], value: &[u8]) {
+        let ns = self.arena.len();
+        self.arena.extend_from_slice(name);
+        let ne = self.arena.len();
+        self.arena.extend_from_slice(value);
+        let ve = self.arena.len();
+        self.entries.push((ns, ne, ne, ve));
+    }
+
+    #[inline]
+    fn has_override(&self, mask: u64, name: &[u8]) -> bool {
+        if mask & hdr_first_bit(name) == 0 {
+            return false;
+        }
+        self.entries
+            .iter()
+            .any(|&(ns, ne, _, _)| self.arena[ns..ne].eq_ignore_ascii_case(name))
+    }
+}
+
+thread_local! {
+    static PROXY_HDR_SCRATCH: std::cell::RefCell<ProxyHdrScratch> = const {
+        std::cell::RefCell::new(ProxyHdrScratch {
+            arena: Vec::new(),
+            entries: Vec::new(),
+        })
+    };
+}
+
+#[inline]
+fn hdr_first_bit(name: &[u8]) -> u64 {
+    match name.first() {
+        Some(&b) => 1u64 << (b.to_ascii_lowercase() & 63),
+        None => 0,
+    }
+}
+
+#[inline]
+fn format_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+fn stream_forward_client_headers(
+    headers_raw: &[u8],
+    scratch: &ProxyHdrScratch,
+    override_mask: u64,
+    out: &mut Vec<u8>,
     ignore_invalid_headers: bool,
     underscores_in_headers: bool,
 ) -> bool {
-    // Whether the client sent `Upgrade` (not forwarded: hop-by-hop).
     let mut upgrade = false;
     let mut block = headers_raw;
     while !block.is_empty() {
-        let line_end = match block.iter().position(|&b| b == b'\n') {
-            Some(i) => i,
-            None => block.len(),
+        let line = match memchr::memchr(b'\n', block) {
+            Some(i) => {
+                let l = &block[..i];
+                block = &block[i + 1..];
+                l
+            }
+            None => std::mem::take(&mut block),
         };
-        let line = &block[..line_end];
-        block = &block[(line_end + 1).min(block.len())..];
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             continue;
         }
-        let colon = match line.iter().position(|&b| b == b':') {
-            Some(i) => i,
-            None => continue,
+        let Some(colon) = memchr::memchr(b':', line) else {
+            continue;
         };
         let name = &line[..colon];
         match classify_header_name_policy(name, underscores_in_headers) {
@@ -544,13 +616,9 @@ pub(crate) fn forward_client_headers<'a>(
             upgrade |= name.eq_ignore_ascii_case(b"upgrade");
             continue;
         }
-        // Skip headers that we recompute or that an override already
-        // emitted (Host, Content-Length, etc.).
-        let overridden = overrides.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
-        if overridden {
+        if scratch.has_override(override_mask, name) {
             continue;
         }
-        // Trim OWS on the value side, matching parse_header_line.
         let mut v = &line[colon + 1..];
         while let Some((&c, rest)) = v.split_first() {
             if c == b' ' || c == b'\t' {
@@ -566,7 +634,13 @@ pub(crate) fn forward_client_headers<'a>(
                 break;
             }
         }
-        out.push(crate::proxy::ProxyHeader { name, value: v });
+        if v.is_empty() {
+            continue;
+        }
+        out.extend_from_slice(name);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(v);
+        out.extend_from_slice(b"\r\n");
     }
     upgrade
 }
@@ -1030,86 +1104,9 @@ pub(crate) fn run_location_handler(
             }
         };
 
-        // Build the final header set: proxy_set_header overrides first
-        // (nginx wins ties on declaration order) plus a synthesized
-        // default Host when the user didn't override it; then forwarded
-        // client headers (filtered for hop-by-hop and override conflicts).
-        // Names are always `&'static [u8]` (either prepared at parse time or
-        // hardcoded byte strings here), so we hold them by reference and
-        // only allocate Vec<u8> for values that need rendering.
-        let mut overrides_buf: Vec<(&[u8], Vec<u8>)> =
-            Vec::with_capacity(proxy.set_headers.len() + 2);
-        let mut have_host_override = false;
-        let mut have_content_length_override = false;
-        let mut have_connection_override = false;
-        for sh in proxy.set_headers {
-            let mut value = Vec::with_capacity(32);
-            render_parts(sh.value, &proxy_render_ctx, &mut value);
-            http::make_header_value_safe(&mut value);
-            if sh.name.eq_ignore_ascii_case(b"host") {
-                have_host_override = true;
-            }
-            if sh.name.eq_ignore_ascii_case(b"content-length") {
-                have_content_length_override = true;
-            }
-            if sh.name.eq_ignore_ascii_case(b"connection") {
-                have_connection_override = true;
-            }
-            overrides_buf.push((sh.name, value));
-        }
-        if !have_host_override {
-            overrides_buf.insert(0, (b"Host", host_header.to_vec()));
-            if proxy.http_version == 2 {
-                // Sent as `:authority` (`upstream_h2`); the empty `Host`
-                // still keeps the client's out.
-                let host = std::mem::take(&mut overrides_buf[0].1);
-                overrides_buf.insert(0, (b":authority", host));
-            }
-        }
-
         // Pool eligibility: HTTP/1.1 or HTTP/2 + the upstream block has a
         // keepalive pool (every `upstream {}` block unless `keepalive 0;`).
-        // Drives both the Connection-header default below and `run_proxy`'s
-        // pool-release decision.
         let pool_eligible = proxy.http_version != 0 && upstream.keepalive_max_idle.is_some();
-
-        // nginx 1.29.7 sends no Connection header by default
-        // (ngx_http_proxy_headers). Over HTTP/1.1 with no pool to take the
-        // connection back, ruxen still says `close`, as before 1.29.7: the
-        // backend then closes first and holds the TIME_WAIT, not ruxen,
-        // whose ephemeral ports would run out under load (#582).
-        if !have_connection_override && proxy.http_version == 1 && !pool_eligible {
-            overrides_buf.push((b"Connection", b"close".to_vec()));
-        }
-
-        if cache.as_ref().is_some_and(|c| c.cacheable) {
-            // ngx_http_proxy_cache_headers: with a cache (once
-            // proxy_cache_min_uses is reached) the upstream gets no
-            // conditional or range request headers, so what comes back can
-            // be stored whole; a revalidation asks with the stale entry's
-            // validators.
-            let (last_modified, etag) = cache
-                .as_ref()
-                .filter(|c| c.conf.revalidate)
-                .and_then(|c| c.stale.as_ref())
-                .map_or((None, None), |stale| stale.validators());
-            let none = None;
-            for (name, value) in [
-                (&b"If-Modified-Since"[..], last_modified),
-                (&b"If-Unmodified-Since"[..], none),
-                (&b"If-None-Match"[..], etag),
-                (&b"If-Match"[..], none),
-                (&b"Range"[..], none),
-                (&b"If-Range"[..], none),
-            ] {
-                if !overrides_buf
-                    .iter()
-                    .any(|(n, _)| n.eq_ignore_ascii_case(name))
-                {
-                    overrides_buf.push((name, value.map_or(Vec::new(), <[u8]>::to_vec)));
-                }
-            }
-        }
 
         // Decide on the body to forward. `proxy_set_body` replaces it;
         // proxy_pass_request_body off ⇒ never forward; otherwise, pass the
@@ -1119,9 +1116,6 @@ pub(crate) fn run_location_handler(
             render_parts(parts, &proxy_render_ctx, &mut body);
             body
         });
-        // `proxy_request_buffering off` (#134): the body goes from the
-        // feed, what came with the header included, as the client sends
-        // it. Once a pass sent some, there is none for another.
         let body_feed = req
             .body_feed
             .filter(|f| set_body.is_none() && proxy.pass_request_body && !f.started());
@@ -1136,14 +1130,9 @@ pub(crate) fn run_location_handler(
             None if body_feed.is_some_and(|f| f.chunked()) => 0,
             None if body_feed.is_some() => req.body_len,
             None if proxy.pass_request_body && req.body_file.is_some() => req.body_len,
-            // A body dropped unread (discarded, or over the limit, on the
-            // way to an error page) has a length and no bytes: none go
-            // upstream, as in nginx.
             None if proxy.pass_request_body => req.body.len() as u64,
             None => 0,
         };
-        // A body too large to keep in memory is only in the temp file;
-        // `run_proxy` streams it after the header block.
         let body_file = req
             .body_file
             .filter(|_| forward_len > forward_body.len() as u64)
@@ -1152,63 +1141,13 @@ pub(crate) fn run_location_handler(
                 file,
                 len: forward_len,
             });
-        // Content-Length is the length of the body forwarded, as nginx's
-        // `$proxy_internal_body_length`: an empty one says 0 when the
-        // client framed a body (a Content-Length, a chunked body, an
-        // HTTP/2 stream with DATA) or `proxy_set_body` gave one, whatever
-        // the method; a request without body framing has none (#493).
-        if body_feed.is_some_and(|f| f.chunked()) {
-            overrides_buf.push((b"Transfer-Encoding", b"chunked".to_vec()));
-        } else if !have_content_length_override {
-            if forward_len > 0 {
-                overrides_buf.push((b"Content-Length", forward_len.to_string().into_bytes()));
-            } else if set_body.is_some() || body_framed(req.headers_raw) {
-                overrides_buf.push((b"Content-Length", b"0".to_vec()));
-            }
-        }
-
-        let mut headers: Vec<crate::proxy::ProxyHeader<'_>> =
-            Vec::with_capacity(overrides_buf.len() + 8);
-        for (name, value) in &overrides_buf {
-            headers.push(crate::proxy::ProxyHeader {
-                name,
-                value: value.as_slice(),
-            });
-        }
-        let client_upgrade = if proxy.pass_request_headers {
-            // Forward client headers that aren't hop-by-hop, aren't
-            // explicitly overridden, and aren't Content-Length / Host
-            // (recomputed above). Iterate the raw header block; the
-            // parser already lowercased names in place so the names
-            // here are byte-for-byte the lowercased forms.
-            // We can't extend `headers` while iterating because the
-            // lifetime ties slice references to headers_raw.
-            forward_client_headers(
-                req.headers_raw,
-                &overrides_buf,
-                &mut headers,
-                proxy.ignore_invalid_headers,
-                proxy.underscores_in_headers,
-            )
-        } else {
-            lookup_request_header(req.headers_raw, b"upgrade").is_some()
-        };
-
-        // A large client body is sent from its own buffer, after the
-        // header block, instead of being copied into it (#289). A small
-        // one is copied: one buffer, one write.
         let (forward_body, separate_body) =
             if set_body.is_none() && forward_body.len() > crate::proxy::SEPARATE_BODY_MIN {
                 (&[][..], req.body.clone())
             } else {
                 (forward_body, bytes::Bytes::new())
             };
-        // Pooled: with the body in it the buffer is as large as the body,
-        // and a fresh one per request faults its pages in each time (#289).
         let mut request = crate::worker::take_body_buffer(0);
-        // The method sent upstream, in nginx's order
-        // (ngx_http_proxy_create_request): a HEAD the cache turns into a
-        // GET, then `proxy_method`, then the client's.
         let mut proxy_method = Vec::new();
         let method_bytes = if cache.as_ref().is_some_and(|c| c.head_as_get) {
             &b"GET"[..]
@@ -1218,14 +1157,129 @@ pub(crate) fn run_location_handler(
         } else {
             req.method_bytes
         };
-        crate::proxy::write_request(
-            &mut request,
-            method_bytes,
-            request_uri,
-            proxy.http_version,
-            &headers,
-            forward_body,
-        );
+
+        // Zero-heap-allocation streaming header construction via worker-local
+        // `PROXY_HDR_SCRATCH` + SIMD `memchr`.
+        let client_upgrade = PROXY_HDR_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear();
+            let mut override_mask = 0u64;
+            let have_host_override = proxy
+                .set_headers
+                .iter()
+                .any(|sh| sh.name.eq_ignore_ascii_case(b"host"));
+            if !have_host_override {
+                if proxy.http_version == 2 {
+                    override_mask |= hdr_first_bit(b":authority") | hdr_first_bit(b"Host");
+                    scratch.push_bytes(b":authority", host_header);
+                    scratch.push_bytes(b"Host", b"");
+                } else {
+                    override_mask |= hdr_first_bit(b"Host");
+                    scratch.push_bytes(b"Host", host_header);
+                }
+            }
+            let mut have_content_length_override = false;
+            let mut have_connection_override = false;
+            for sh in proxy.set_headers {
+                if sh.name.eq_ignore_ascii_case(b"content-length") {
+                    have_content_length_override = true;
+                }
+                if sh.name.eq_ignore_ascii_case(b"connection") {
+                    have_connection_override = true;
+                }
+                override_mask |= hdr_first_bit(sh.name);
+                let ns = scratch.arena.len();
+                scratch.arena.extend_from_slice(sh.name);
+                let ne = scratch.arena.len();
+                render_parts(sh.value, &proxy_render_ctx, &mut scratch.arena);
+                http::make_header_value_safe(&mut scratch.arena[ne..]);
+                let ve = scratch.arena.len();
+                scratch.entries.push((ns, ne, ne, ve));
+            }
+            if !have_connection_override && proxy.http_version == 1 && !pool_eligible {
+                override_mask |= hdr_first_bit(b"Connection");
+                scratch.push_bytes(b"Connection", b"close");
+            }
+            if cache.as_ref().is_some_and(|c| c.cacheable) {
+                let (last_modified, etag) = cache
+                    .as_ref()
+                    .filter(|c| c.conf.revalidate)
+                    .and_then(|c| c.stale.as_ref())
+                    .map_or((None, None), |stale| stale.validators());
+                let none: Option<&[u8]> = None;
+                for (name, value) in [
+                    (&b"If-Modified-Since"[..], last_modified),
+                    (&b"If-Unmodified-Since"[..], none),
+                    (&b"If-None-Match"[..], etag),
+                    (&b"If-Match"[..], none),
+                    (&b"Range"[..], none),
+                    (&b"If-Range"[..], none),
+                ] {
+                    if !scratch.has_override(override_mask, name) {
+                        override_mask |= hdr_first_bit(name);
+                        scratch.push_bytes(name, value.unwrap_or(b""));
+                    }
+                }
+            }
+            if body_feed.is_some_and(|f| f.chunked()) {
+                override_mask |= hdr_first_bit(b"Transfer-Encoding");
+                scratch.push_bytes(b"Transfer-Encoding", b"chunked");
+            } else if !have_content_length_override {
+                if forward_len > 0 {
+                    let mut cl_buf = [0u8; 20];
+                    let digits = format_u64_stack(forward_len, &mut cl_buf);
+                    override_mask |= hdr_first_bit(b"Content-Length");
+                    scratch.push_bytes(b"Content-Length", digits);
+                } else if set_body.is_some() || body_framed(req.headers_raw) {
+                    override_mask |= hdr_first_bit(b"Content-Length");
+                    scratch.push_bytes(b"Content-Length", b"0");
+                }
+            }
+
+            let est = method_bytes.len()
+                + request_uri.len()
+                + scratch.arena.len()
+                + scratch.entries.len() * 4
+                + req.headers_raw.len()
+                + forward_body.len()
+                + 32;
+            request.reserve(est);
+            request.extend_from_slice(method_bytes);
+            request.push(b' ');
+            request.extend_from_slice(request_uri);
+            request.extend_from_slice(if proxy.http_version != 0 {
+                b" HTTP/1.1\r\n"
+            } else {
+                b" HTTP/1.0\r\n"
+            });
+            for &(ns, ne, vs, ve) in &scratch.entries {
+                if vs == ve {
+                    continue;
+                }
+                request.extend_from_slice(&scratch.arena[ns..ne]);
+                request.extend_from_slice(b": ");
+                request.extend_from_slice(&scratch.arena[vs..ve]);
+                request.extend_from_slice(b"\r\n");
+            }
+            let upgrade = if proxy.pass_request_headers {
+                stream_forward_client_headers(
+                    req.headers_raw,
+                    &scratch,
+                    override_mask,
+                    &mut request,
+                    proxy.ignore_invalid_headers,
+                    proxy.underscores_in_headers,
+                )
+            } else {
+                lookup_request_header(req.headers_raw, b"upgrade").is_some()
+            };
+            request.extend_from_slice(b"\r\n");
+            request.extend_from_slice(forward_body);
+            if scratch.arena.capacity() > 64 * 1024 {
+                scratch.arena = Vec::with_capacity(1024);
+            }
+            upgrade
+        });
         // Pre-render error_page targets when proxy_intercept_errors is on.
         // Rendering happens here so run_proxy doesn't need a RenderCtx
         // (its borrowed slices wouldn't survive into the worker await

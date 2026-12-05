@@ -232,6 +232,13 @@ impl RenderCtx<'_> {
                     out.extend_from_slice(if self.tls.is_some() { b"h2" } else { b"h2c" });
                 }
             }
+            // An HTTP/3 stream's request line says `HTTP/3.0` (`worker::h3`);
+            // nginx expands `$http3` to `"h3"` (or `"hq"` for HTTP/0.9 over QUIC).
+            Variable::Http3 => {
+                if server_protocol(self.request_line) == b"HTTP/3.0" {
+                    out.extend_from_slice(b"h3");
+                }
+            }
             Variable::Host => out.extend_from_slice(self.host),
             Variable::RemoteAddr => out.extend_from_slice(self.remote_addr),
             // ngx_http_variable_binary_remote_addr: the address bytes; a
@@ -341,6 +348,13 @@ impl RenderCtx<'_> {
                         out.push(HEX[(b >> 4) as usize]);
                         out.push(HEX[(b & 0xf) as usize]);
                     }
+                }
+            }
+            // nginx's ngx_ssl_get_early_data: `"1"` while TLS 1.3 early data
+            // is in use (`SSL_EARLY_DATA_ACCEPTED`), empty otherwise.
+            Variable::SslEarlyData => {
+                if self.tls.is_some_and(|info| info.is_early_data()) {
+                    out.push(b'1');
                 }
             }
             // ngx_ssl_get_client_verify: empty outside TLS (#113).

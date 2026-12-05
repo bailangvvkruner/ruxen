@@ -112,6 +112,8 @@ pub struct HandshakeInfo {
     /// `true` when rustls reported `HandshakeKind::Resumed` for this
     /// connection — drives `$ssl_session_reused`.
     pub session_reused: bool,
+    /// Shared flag driving `$ssl_early_data` (`"1"` while 0-RTT is active).
+    pub early_data: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// `$ssl_session_id` bytes (`TlsStream::session_id`).
     pub session_id: Option<[u8; 32]>,
     /// The client's certificate, checked once after the handshake against
@@ -132,7 +134,9 @@ impl HandshakeInfo {
             server_name: conn.server_name().map(|s| s.to_string()),
             protocol_version: conn.protocol_version(),
             negotiated_cipher_suite: conn.negotiated_cipher_suite(),
-            session_reused: matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed)),
+            session_reused: matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed))
+                || stream.early_data_flag().is_some(),
+            early_data: stream.early_data_flag(),
             session_id: stream.session_id().copied(),
             client_verify: verify
                 .map(|v| v.check(conn.peer_certificates()))
@@ -142,6 +146,13 @@ impl HandshakeInfo {
                 .and_then(|chain| chain.first())
                 .map(|leaf| Arc::from(leaf.as_ref())),
         }
+    }
+
+    #[inline]
+    pub fn is_early_data(&self) -> bool {
+        self.early_data
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 

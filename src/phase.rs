@@ -3223,24 +3223,59 @@ pub(crate) fn match_location<'a>(
         // `r->uri.data` as raw bytes, and so do we.
         // One pass over all of them finds the first match in declaration
         // order (#248); only that one's captures are taken.
-        let first = match &server.regex_location_set {
-            Some(set) => set.matches(path).iter().next(),
-            None => None,
-        };
-        let candidates: &[crate::worker::PreparedRegexLocation] = match first {
-            Some(i) => &server.regex_locations[i..=i],
-            None if server.regex_location_set.is_some() => &[],
-            None => &server.regex_locations,
-        };
-        for rloc in candidates {
-            if let Some(captures) = rloc.regex.captures(path) {
-                rewrite_state.set_numbered_from_regex_captures(&captures, path);
-                return Some(MatchedLocation::from_regex(rloc));
+        if let Some(set) = &server.regex_location_set {
+            if let Some(i) = set.matches(path).iter().next() {
+                let rloc = &server.regex_locations[i];
+                if !rloc.needs_captures {
+                    rewrite_state.clear_numbered_captures();
+                    return Some(MatchedLocation::from_regex(rloc));
+                }
+                if match_regex_into(&rloc.regex, path, rewrite_state) {
+                    return Some(MatchedLocation::from_regex(rloc));
+                }
+            }
+        } else {
+            for rloc in &server.regex_locations {
+                if !rloc.needs_captures {
+                    if rloc.regex.is_match(path) {
+                        rewrite_state.clear_numbered_captures();
+                        return Some(MatchedLocation::from_regex(rloc));
+                    }
+                } else if match_regex_into(&rloc.regex, path, rewrite_state) {
+                    return Some(MatchedLocation::from_regex(rloc));
+                }
             }
         }
     }
 
     best.map(MatchedLocation::from_prefix)
+}
+
+thread_local! {
+    static REGEX_LOC_SLOTS: std::cell::RefCell<Vec<Option<regex::bytes::CaptureLocations>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn match_regex_into(
+    regex: &regex::bytes::Regex,
+    path: &[u8],
+    rewrite_state: &mut RewriteState,
+) -> bool {
+    let n = regex.captures_len();
+    REGEX_LOC_SLOTS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.len() <= n {
+            slots.resize_with(n + 1, || None);
+        }
+        let locs = slots[n].get_or_insert_with(|| regex.capture_locations());
+        if regex.captures_read(locs, path).is_some() {
+            rewrite_state.set_numbered_from_capture_locations(locs, path);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// `match_location` for a server with nested locations, as nginx's

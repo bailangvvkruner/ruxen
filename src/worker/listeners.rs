@@ -19,13 +19,15 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use super::{
-    PreparedHttp, claim_addresses, errno_text, listen_socket, set_deferred, set_listen_options,
+    PreparedHttp, claim_addresses, claim_udp_addresses, errno_text, listen_socket, quic_socket,
+    set_deferred, set_listen_options, set_udp_listen_options,
 };
 
 /// The listening sockets `main` holds.
 #[derive(Default)]
 pub struct ListenerSet {
     tcp: Vec<TcpGroup>,
+    udp: Vec<UdpGroup>,
     unix: Vec<(PathBuf, OwnedFd)>,
 }
 
@@ -37,10 +39,18 @@ struct TcpGroup {
     slots: Vec<OwnedFd>,
 }
 
+/// One QUIC UDP address's sockets, one per worker slot (`listen … quic`).
+struct UdpGroup {
+    addr: SocketAddr,
+    ipv6only: bool,
+    slots: Vec<OwnedFd>,
+}
+
 /// What a worker accepts on: (listen index, descriptor in `main`'s fd
 /// table), and the other listening descriptors its copy of the table
 /// holds, to close.
 pub struct WorkerListeners {
+    pub worker_id: usize,
     pub own: Vec<(usize, RawFd)>,
     pub foreign: Vec<RawFd>,
 }
@@ -59,6 +69,8 @@ impl ListenerSet {
     ) -> Result<Vec<WorkerListeners>, String> {
         let tcp_before = self.tcp.len();
         let slots_before: Vec<usize> = self.tcp.iter().map(|g| g.slots.len()).collect();
+        let udp_before = self.udp.len();
+        let udp_slots_before: Vec<usize> = self.udp.iter().map(|g| g.slots.len()).collect();
         let unix_before = self.unix.len();
         let result = self.open_inner(http, workers);
         if result.is_err() {
@@ -67,10 +79,15 @@ impl ListenerSet {
             for (group, &n) in self.tcp.iter_mut().zip(&slots_before) {
                 group.slots.truncate(n);
             }
+            self.udp.truncate(udp_before);
+            for (group, &n) in self.udp.iter_mut().zip(&udp_slots_before) {
+                group.slots.truncate(n);
+            }
             return result.map(|_| Vec::new());
         }
         let mut out: Vec<WorkerListeners> = (0..workers)
-            .map(|_| WorkerListeners {
+            .map(|worker_id| WorkerListeners {
+                worker_id,
                 own: Vec::new(),
                 foreign: Vec::new(),
             })
@@ -79,6 +96,9 @@ impl ListenerSet {
             for (listen_index, listen) in http.listens.iter().enumerate() {
                 let fd = match listen.unix {
                     Some(path) => self.unix_fd(path),
+                    None if listen.quic.is_some() => self
+                        .udp_group(listen.addr, listen.socket.ipv6only)
+                        .map(|g| g.slots[worker].as_raw_fd()),
                     None => self
                         .group(listen.addr, listen.socket.ipv6only)
                         .map(|g| g.slots[worker].as_raw_fd()),
@@ -102,14 +122,62 @@ impl ListenerSet {
         let new: Vec<_> = http
             .listens
             .iter()
-            .filter(|l| l.unix.is_none() && self.group(l.addr, l.socket.ipv6only).is_none())
+            .filter(|l| {
+                l.unix.is_none()
+                    && l.quic.is_none()
+                    && self.group(l.addr, l.socket.ipv6only).is_none()
+            })
             .collect();
         claim_addresses(&new)?;
+        let new_udp: Vec<_> = http
+            .listens
+            .iter()
+            .filter(|l| {
+                l.unix.is_none()
+                    && l.quic.is_some()
+                    && self.udp_group(l.addr, l.socket.ipv6only).is_none()
+            })
+            .collect();
+        claim_udp_addresses(&new_udp)?;
         for listen in &http.listens {
             if let Some(path) = listen.unix {
                 if self.unix_fd(path).is_none() {
                     let fd = bind_unix(path, listen.socket.backlog)?;
                     self.unix.push((path.to_path_buf(), fd));
+                }
+                continue;
+            }
+            if let Some(quic) = &listen.quic {
+                let index = match self
+                    .udp
+                    .iter()
+                    .position(|g| g.addr == listen.addr && g.ipv6only == listen.socket.ipv6only)
+                {
+                    Some(i) => {
+                        for fd in &self.udp[i].slots {
+                            reconfigure_udp(http, listen, fd);
+                        }
+                        i
+                    }
+                    None => {
+                        self.udp.push(UdpGroup {
+                            addr: listen.addr,
+                            ipv6only: listen.socket.ipv6only,
+                            slots: Vec::new(),
+                        });
+                        self.udp.len() - 1
+                    }
+                };
+                while self.udp[index].slots.len() < workers {
+                    let socket = quic_socket(http, listen).map_err(|e| {
+                        format!("bind() to {} failed ({})", listen.addr, errno_text(&e))
+                    })?;
+                    self.udp[index].slots.push(socket.into());
+                }
+                if quic.bpf
+                    && let Some(slot0) = self.udp[index].slots.first()
+                {
+                    super::h3::attach_reuseport_cbpf(slot0.as_raw_fd(), quic.cid_tag, workers);
                 }
                 continue;
             }
@@ -151,7 +219,20 @@ impl ListenerSet {
     pub fn retain(&mut self, http: &PreparedHttp, workers: usize) {
         self.tcp.retain_mut(|group| {
             let used = http.listens.iter().any(|l| {
-                l.unix.is_none() && l.addr == group.addr && l.socket.ipv6only == group.ipv6only
+                l.unix.is_none()
+                    && l.quic.is_none()
+                    && l.addr == group.addr
+                    && l.socket.ipv6only == group.ipv6only
+            });
+            group.slots.truncate(if used { workers } else { 0 });
+            used
+        });
+        self.udp.retain_mut(|group| {
+            let used = http.listens.iter().any(|l| {
+                l.unix.is_none()
+                    && l.quic.is_some()
+                    && l.addr == group.addr
+                    && l.socket.ipv6only == group.ipv6only
             });
             group.slots.truncate(if used { workers } else { 0 });
             used
@@ -173,12 +254,17 @@ impl ListenerSet {
     /// which holds the socket after the thread is gone (#495). An accept in
     /// flight fails then, so the workers must be stopping already.
     pub fn close(&mut self) {
-        let sockets = self.tcp.iter().flat_map(|g| &g.slots);
+        let sockets = self
+            .tcp
+            .iter()
+            .flat_map(|g| &g.slots)
+            .chain(self.udp.iter().flat_map(|g| &g.slots));
         for fd in sockets.chain(self.unix.iter().map(|(_, fd)| fd)) {
             let _ = socket2::SockRef::from(fd).shutdown(std::net::Shutdown::Both);
         }
         self.remove_unix_files();
         self.tcp.clear();
+        self.udp.clear();
         self.unix.clear();
     }
 
@@ -196,6 +282,12 @@ impl ListenerSet {
             .find(|g| g.addr == addr && g.ipv6only == ipv6only)
     }
 
+    fn udp_group(&self, addr: SocketAddr, ipv6only: bool) -> Option<&UdpGroup> {
+        self.udp
+            .iter()
+            .find(|g| g.addr == addr && g.ipv6only == ipv6only)
+    }
+
     fn unix_fd(&self, path: &Path) -> Option<RawFd> {
         self.unix
             .iter()
@@ -207,6 +299,11 @@ impl ListenerSet {
         self.tcp
             .iter()
             .flat_map(|g| g.slots.iter().map(AsRawFd::as_raw_fd))
+            .chain(
+                self.udp
+                    .iter()
+                    .flat_map(|g| g.slots.iter().map(AsRawFd::as_raw_fd)),
+            )
             .chain(self.unix.iter().map(|(_, fd)| fd.as_raw_fd()))
     }
 }
@@ -219,6 +316,11 @@ fn reconfigure(http: &PreparedHttp, listen: &super::PreparedListen, fd: &OwnedFd
     set_listen_options(http, listen, &socket);
     let _ = socket.listen(listen.socket.backlog);
     set_deferred(http, listen, &socket, true);
+}
+
+fn reconfigure_udp(http: &PreparedHttp, listen: &super::PreparedListen, fd: &OwnedFd) {
+    let socket = socket2::SockRef::from(fd);
+    set_udp_listen_options(http, listen, &socket);
 }
 
 /// Bind a `listen unix:` socket (#263), as ngx_open_listening_sockets: a

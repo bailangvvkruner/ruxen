@@ -46,6 +46,63 @@ const READ_BUF_SIZE: usize = 17 * 1024;
 const DIRECT_SEND_MIN: usize = 16 * 1024;
 
 const WRITE_BUF_KEEP: usize = 32 * 1024;
+const TLS_POOL_MAX: usize = 256;
+
+thread_local! {
+    static TLS_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn take_tls_buf() -> Vec<u8> {
+    TLS_BUF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Vec::with_capacity(READ_BUF_SIZE))
+}
+
+#[inline]
+fn give_tls_buf(mut buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if !(READ_BUF_SIZE..=WRITE_BUF_KEEP).contains(&cap) {
+        return;
+    }
+    buf.clear();
+    let _ = TLS_BUF_POOL.try_with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < TLS_POOL_MAX
+        {
+            pool.push(buf);
+        }
+    });
+}
+
+/// Wrapper returning owned TLS ciphertext buffers to `TLS_BUF_POOL` on drop
+/// without implementing `Drop` on `TlsStream` itself (so `into_ktls` can still
+/// move `self.io` out by value).
+#[derive(Debug, Default)]
+struct TlsBuf(Vec<u8>);
+
+impl std::ops::Deref for TlsBuf {
+    type Target = Vec<u8>;
+    #[inline]
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TlsBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
+impl Drop for TlsBuf {
+    #[inline]
+    fn drop(&mut self) {
+        give_tls_buf(mem::take(&mut self.0));
+    }
+}
 
 /// What a client opened on a TLS port with.
 #[allow(clippy::large_enum_variant)] // once per connection; its size is part of #467
@@ -68,8 +125,18 @@ fn starts_tls(first: u8) -> bool {
 
 /// The first read on a TLS port: `None` at EOF.
 async fn first_read<IO: AsyncReadRent>(io: &mut IO) -> io::Result<Option<Vec<u8>>> {
-    let (res, buf) = io.read(Vec::with_capacity(READ_BUF_SIZE)).await;
-    Ok((res? > 0).then_some(buf))
+    let (res, buf) = io.read(take_tls_buf()).await;
+    match res {
+        Ok(n) if n > 0 => Ok(Some(buf)),
+        Ok(_) => {
+            give_tls_buf(buf);
+            Ok(None)
+        }
+        Err(e) => {
+            give_tls_buf(buf);
+            Err(e)
+        }
+    }
 }
 
 fn handshake_eof() -> io::Error {
@@ -255,6 +322,7 @@ impl TlsAcceptor {
         };
         let choice = choose(accepted.client_hello().server_name());
         if choice == Choice::Reject {
+            give_tls_buf(buf);
             // A plaintext fatal alert record, unrecognized_name (112): no
             // keys exist yet, for TLS 1.2 and 1.3 alike.
             let _ = io
@@ -283,13 +351,15 @@ impl TlsAcceptor {
         let conn = match accepted.into_connection(config) {
             Ok(conn) => conn,
             Err((e, mut alert)) => {
+                give_tls_buf(buf);
                 let mut out = Vec::new();
                 let _ = alert.write_all(&mut out);
                 let _ = io.write_all(out).await;
                 return Err(io::Error::new(io::ErrorKind::InvalidData, e));
             }
         };
-        self.handshake_with(io, conn, Vec::new(), records)
+        buf.clear();
+        self.handshake_with(io, conn, buf, records)
             .await
             .map(|s| Accepted::Tls(s, verify))
     }
@@ -320,9 +390,12 @@ impl TlsAcceptor {
         let mut stream = TlsStream {
             io,
             conn,
-            rbuf,
+            rbuf: TlsBuf(rbuf),
             rpos: 0,
-            wbuf: Vec::new(),
+            early_buf: Vec::new(),
+            early_pos: 0,
+            early_flag: None,
+            wbuf: TlsBuf::default(),
             session_id,
             records,
         };
@@ -336,12 +409,17 @@ pub struct TlsStream<IO, C = ServerConnection> {
     io: IO,
     conn: C,
     /// Ciphertext read from `io`; `rbuf[rpos..]` hasn't been handed to
-    /// rustls yet. Allocated on the first read.
-    rbuf: Vec<u8>,
+    /// rustls yet. Pooled across connections via `TlsBuf`.
+    rbuf: TlsBuf,
     rpos: usize,
-    /// Outgoing ciphertext staging, reused across writes (see
-    /// `WRITE_BUF_KEEP`).
-    wbuf: Vec<u8>,
+    /// Decrypted TLS 1.3 0-RTT early-data bytes (`early_buf[early_pos..]`).
+    early_buf: Vec<u8>,
+    early_pos: usize,
+    /// Shared flag driving `$ssl_early_data`: `true` while serving 0-RTT
+    /// bytes or before the 1-RTT handshake completes.
+    early_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Outgoing ciphertext staging, reused across writes and connections.
+    wbuf: TlsBuf,
     /// The session's `$ssl_session_id` bytes, with `with_session_ids`.
     session_id: Option<[u8; 32]>,
     /// Where the records of what rustls was given end, with kTLS on
@@ -353,6 +431,23 @@ impl<IO> TlsStream<IO> {
     /// The rustls session, for reading negotiated parameters.
     pub fn connection(&self) -> &ServerConnection {
         &self.conn
+    }
+
+    /// Shared `$ssl_early_data` flag when TLS 1.3 0-RTT was accepted.
+    pub fn early_data_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.early_flag.clone()
+    }
+
+    /// Clear `$ssl_early_data` between requests once the 1-RTT handshake is
+    /// complete and all 0-RTT bytes have been consumed.
+    #[inline]
+    pub fn refresh_early_data_flag(&self) {
+        if !self.conn.is_handshaking()
+            && self.early_pos >= self.early_buf.len()
+            && let Some(flag) = &self.early_flag
+        {
+            flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// The id `with_session_ids` gave this session: drawn on a full
@@ -416,7 +511,12 @@ impl<IO> TlsStream<IO> {
         ) else {
             return IntoKtls::Userspace(self);
         };
-        if !records.at_boundary() || self.conn.wants_write() || !attach(&self.io, version, suite) {
+        if self.conn.is_handshaking()
+            || self.early_pos < self.early_buf.len()
+            || !records.at_boundary()
+            || self.conn.wants_write()
+            || !attach(&self.io, version, suite)
+        {
             return IntoKtls::Userspace(self);
         }
         // The rest of the ciphertext through rustls; the socket's queue
@@ -475,9 +575,12 @@ pub async fn connect<IO: AsyncReadRent + AsyncWriteRent + 'static>(
     let mut stream = TlsStream {
         io,
         conn,
-        rbuf: Vec::new(),
+        rbuf: TlsBuf(take_tls_buf()),
         rpos: 0,
-        wbuf: Vec::new(),
+        early_buf: Vec::new(),
+        early_pos: 0,
+        early_flag: None,
+        wbuf: TlsBuf::default(),
         session_id: None,
         records: None,
     };
@@ -511,17 +614,20 @@ where
     /// The ciphertext buffer, empty and with room for a record, when
     /// everything read so far went to rustls (`!has_buffered_input`).
     pub(crate) fn take_read_buf(&mut self) -> Vec<u8> {
-        let mut buf = mem::take(&mut self.rbuf);
+        let mut buf = mem::take(&mut self.rbuf.0);
         self.rpos = 0;
         buf.clear();
-        buf.reserve(READ_BUF_SIZE);
+        if buf.capacity() < READ_BUF_SIZE {
+            give_tls_buf(buf);
+            buf = take_tls_buf();
+        }
         buf
     }
 
     /// Back from `take_read_buf` with what the socket gave: the next
     /// `read` hands it to rustls before it reads the socket again.
     pub(crate) fn put_read_buf(&mut self, buf: Vec<u8>) {
-        self.rbuf = buf;
+        self.rbuf.0 = buf;
         self.rpos = 0;
     }
 
@@ -536,14 +642,46 @@ where
     /// At EOF the slice is empty: rustls records the TCP EOF, so its
     /// plaintext reader reports `UnexpectedEof` instead of `WouldBlock`.
     #[inline]
-    fn process_read(&mut self) -> io::Result<usize> {
+    fn process_read(&mut self) -> io::Result<usize>
+    where
+        C: 'static,
+    {
         let mut pending = &self.rbuf[self.rpos..];
         let n = self.conn.read_tls(&mut pending)?;
         self.rpos += n;
         self.conn
             .process_new_packets()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.drain_early_data();
         Ok(n)
+    }
+
+    /// Move any decrypted TLS 1.3 0-RTT plaintext from `ServerConnection` into
+    /// `self.early_buf`. Constant-folded away for `ClientConnection`.
+    #[inline]
+    fn drain_early_data(&mut self)
+    where
+        C: 'static,
+    {
+        let Some(srv) =
+            (&mut self.conn as &mut dyn std::any::Any).downcast_mut::<ServerConnection>()
+        else {
+            return;
+        };
+        let handshaking = srv.is_handshaking();
+        if let Some(mut ed) = srv.early_data() {
+            let mut tmp = [0u8; 4096];
+            while let Ok(k) = ed.read(&mut tmp) {
+                if k == 0 {
+                    break;
+                }
+                self.early_buf.extend_from_slice(&tmp[..k]);
+            }
+            if self.early_flag.is_none() {
+                let active = handshaking || self.early_pos < self.early_buf.len();
+                self.early_flag = Some(Arc::new(std::sync::atomic::AtomicBool::new(active)));
+            }
+        }
     }
 
     /// What rustls has queued for the peer, as ciphertext for the socket;
@@ -558,8 +696,12 @@ where
         if !self.conn.wants_write() {
             return Ok(None);
         }
-        let mut buf = mem::take(&mut self.wbuf);
-        buf.clear();
+        let mut buf = mem::take(&mut self.wbuf.0);
+        if buf.capacity() == 0 {
+            buf = take_tls_buf();
+        } else {
+            buf.clear();
+        }
         // A `Vec` sink never pushes back, so this drains the whole queue.
         while self.conn.wants_write() {
             self.conn.write_tls(&mut buf)?;
@@ -603,6 +745,22 @@ where
     /// needs more ciphertext; `UnexpectedEof` after a TCP FIN without
     /// close_notify.
     fn read_plaintext(&mut self, dst: *mut u8, cap: usize) -> io::Result<usize> {
+        if cap == 0 {
+            return Ok(0);
+        }
+        if self.early_pos < self.early_buf.len() {
+            let k = (self.early_buf.len() - self.early_pos).min(cap);
+            // SAFETY: `dst` is valid for `cap` bytes and `k <= cap`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.early_buf.as_ptr().add(self.early_pos), dst, k);
+            }
+            self.early_pos += k;
+            if self.early_pos == self.early_buf.len() {
+                self.early_buf.clear();
+                self.early_pos = 0;
+            }
+            return Ok(k);
+        }
         let mut reader = self.conn.reader();
         let mut n = 0;
         while n < cap {
@@ -622,6 +780,10 @@ where
             reader.consume(k);
             n += k;
         }
+        // Bytes from `conn.reader()` (or clean EOF) belong to the 1-RTT phase.
+        if let Some(flag) = &self.early_flag {
+            flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(n)
     }
 
@@ -629,7 +791,7 @@ where
     #[inline]
     fn put_write_buf(&mut self, buf: Vec<u8>) {
         if buf.capacity() <= WRITE_BUF_KEEP {
-            self.wbuf = buf;
+            self.wbuf.0 = buf;
         }
     }
 
@@ -640,29 +802,39 @@ where
     /// Finished, so it is already here when the handshake completes.
     pub fn has_buffered_input(&self) -> bool {
         // After the handshake `wants_read` is false exactly when rustls
-        // holds unread plaintext or has seen close_notify.
-        self.rpos < self.rbuf.len() || !self.conn.wants_read()
+        // holds unread plaintext or has seen close_notify; during 0-RTT
+        // `early_buf` holds decrypted early data while `wants_read` stays true.
+        self.early_pos < self.early_buf.len()
+            || self.rpos < self.rbuf.len()
+            || !self.conn.wants_read()
     }
 }
 
 impl<IO: AsyncReadRent + AsyncWriteRent + 'static> TlsStream<IO> {
     async fn handshake(&mut self) -> io::Result<()> {
-        loop {
-            // The final pass also flushes what rustls queues right after the
-            // handshake (TLS 1.3 session tickets).
-            self.write_tls().await?;
-            if !self.conn.is_handshaking() {
-                return Ok(());
-            }
-            let n = self.read_tls().await?;
+        // `accept_choosing` may already hold deframed 0-RTT records inside
+        // `conn` from the initial read; process them before checking state.
+        self.conn
+            .process_new_packets()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.drain_early_data();
+        while self.rpos < self.rbuf.len() && self.conn.wants_read() {
+            let prev = self.rpos;
+            let n = self.process_read()?;
             if n == 0 {
-                return Err(handshake_eof());
+                break;
             }
             if let Some(records) = &mut self.records {
-                records.feed(&self.rbuf[self.rpos - n..self.rpos]);
+                records.feed(&self.rbuf[prev..self.rpos]);
             }
-            // A resumed TLS 1.3 session keeps its id, also in the tickets
-            // issued now (after the client's Finished, a later flight).
+        }
+        loop {
+            // The final pass also flushes what rustls queues right after the
+            // handshake (TLS 1.3 session tickets), or the 0.5-RTT ServerHello
+            // flight when early data is accepted.
+            self.write_tls().await?;
+            // A resumed TLS 1.3 session keeps its id, also in 0-RTT and in the
+            // tickets issued once the client's Finished arrives.
             if let Some(id) = &mut self.session_id
                 && let Some(Ok(received)) = self
                     .conn
@@ -673,6 +845,27 @@ impl<IO: AsyncReadRent + AsyncWriteRent + 'static> TlsStream<IO> {
                 *id = received;
                 self.conn.set_resumption_data(&received);
             }
+            self.drain_early_data();
+            if !self.conn.is_handshaking() || self.conn.early_data().is_some() {
+                return Ok(());
+            }
+            let n = self.read_tls().await?;
+            if n == 0 {
+                return Err(handshake_eof());
+            }
+            if let Some(records) = &mut self.records {
+                records.feed(&self.rbuf[self.rpos - n..self.rpos]);
+            }
+            while self.rpos < self.rbuf.len() && self.conn.wants_read() {
+                let prev = self.rpos;
+                let k = self.process_read()?;
+                if k == 0 {
+                    break;
+                }
+                if let Some(records) = &mut self.records {
+                    records.feed(&self.rbuf[prev..self.rpos]);
+                }
+            }
         }
     }
 }
@@ -680,8 +873,8 @@ impl<IO: AsyncReadRent + AsyncWriteRent + 'static> TlsStream<IO> {
 impl<IO, C, D> TlsStream<IO, C>
 where
     IO: AsyncReadRent + AsyncWriteRent + 'static,
-    C: std::ops::DerefMut<Target = ConnectionCommon<D>>,
-    D: SideData,
+    C: std::ops::DerefMut<Target = ConnectionCommon<D>> + 'static,
+    D: SideData + 'static,
 {
     /// Hand rustls the next chunk of ciphertext, reading from the socket
     /// first when nothing is buffered, and process it. Returns 0 at EOF:
@@ -689,7 +882,7 @@ where
     async fn read_tls(&mut self) -> io::Result<usize> {
         if let Some(buf) = self.read_buf_if_drained() {
             let (res, buf) = self.io.read(buf).await;
-            self.rbuf = buf;
+            self.rbuf.0 = buf;
             res?;
         }
         let res = self.process_read();
@@ -722,13 +915,23 @@ where
         Ok(())
     }
 
+    /// Encrypt a single contiguous slice (fast path avoiding vectored overhead).
+    #[inline]
+    async fn write_plaintext_slice(&mut self, src: &[u8]) -> io::Result<usize> {
+        if self.conn.wants_write() {
+            self.write_tls().await?;
+        }
+        let n = self.conn.writer().write(src)?;
+        self.write_tls().await?;
+        Ok(n)
+    }
+
     /// Encrypt as much of `bufs` as rustls accepts (its outgoing limit is
     /// 64 KiB) as one run of records and write it out.
     async fn write_plaintext(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        // Normally a no-op; clears anything left by an earlier failed write
-        // or queued by the read side (alerts, key updates) so the limit
-        // applies to this write alone.
-        self.write_tls().await?;
+        if self.conn.wants_write() {
+            self.write_tls().await?;
+        }
         let n = self.conn.writer().write_vectored(bufs)?;
         self.write_tls().await?;
         Ok(n)
@@ -802,7 +1005,7 @@ where
                 // write side's.
                 let (res, rbuf) = unsafe { IO::read_raw(Self::io_ptr(this), rbuf) }.await;
                 // SAFETY: as above, here and below.
-                unsafe { (*this.as_ptr()).rbuf = rbuf };
+                unsafe { (*this.as_ptr()).rbuf.0 = rbuf };
                 if let Err(e) = res {
                     return (Err(e), buf);
                 }
@@ -841,8 +1044,8 @@ where
 impl<IO, C, D> AsyncReadRent for TlsStream<IO, C>
 where
     IO: AsyncReadRent + AsyncWriteRent + 'static,
-    C: std::ops::DerefMut<Target = ConnectionCommon<D>>,
-    D: SideData,
+    C: std::ops::DerefMut<Target = ConnectionCommon<D>> + 'static,
+    D: SideData + 'static,
 {
     async fn read<T: IoBufMut>(&mut self, mut buf: T) -> BufResult<usize, T> {
         let (dst, cap) = (buf.write_ptr(), buf.bytes_total());
@@ -880,14 +1083,14 @@ where
 impl<IO, C, D> AsyncWriteRent for TlsStream<IO, C>
 where
     IO: AsyncReadRent + AsyncWriteRent + 'static,
-    C: std::ops::DerefMut<Target = ConnectionCommon<D>>,
-    D: SideData,
+    C: std::ops::DerefMut<Target = ConnectionCommon<D>> + 'static,
+    D: SideData + 'static,
 {
     async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
         // SAFETY: `IoBuf` guarantees `bytes_init` initialized bytes at
         // `read_ptr`, and `buf` is owned here until we return it.
         let src = unsafe { std::slice::from_raw_parts(buf.read_ptr(), buf.bytes_init()) };
-        let res = self.write_plaintext(&[IoSlice::new(src)]).await;
+        let res = self.write_plaintext_slice(src).await;
         (res, buf)
     }
 
@@ -897,15 +1100,25 @@ where
         // is owned here until we return it.
         let iovecs =
             unsafe { std::slice::from_raw_parts(buf.read_iovec_ptr(), buf.read_iovec_len()) };
-        let slices: Vec<IoSlice<'_>> = iovecs
-            .iter()
-            .map(|v| {
-                IoSlice::new(unsafe {
+        let res = if iovecs.len() <= 8 {
+            let mut stack = [IoSlice::new(&[]); 8];
+            for (dst, v) in stack.iter_mut().zip(iovecs.iter()) {
+                *dst = IoSlice::new(unsafe {
                     std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len)
+                });
+            }
+            self.write_plaintext(&stack[..iovecs.len()]).await
+        } else {
+            let slices: Vec<IoSlice<'_>> = iovecs
+                .iter()
+                .map(|v| {
+                    IoSlice::new(unsafe {
+                        std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len)
+                    })
                 })
-            })
-            .collect();
-        let res = self.write_plaintext(&slices).await;
+                .collect();
+            self.write_plaintext(&slices).await
+        };
         (res, buf)
     }
 

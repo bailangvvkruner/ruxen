@@ -437,7 +437,7 @@ fn h2_server(
 }
 
 /// `host[:port]` → `host`, brackets of an IPv6 literal kept.
-fn strip_port(host: &[u8]) -> &[u8] {
+pub(crate) fn strip_port(host: &[u8]) -> &[u8] {
     match host.iter().rposition(|&b| b == b':') {
         Some(i) if !host[i..].contains(&b']') && host[i + 1..].iter().all(u8::is_ascii_digit) => {
             &host[..i]

@@ -529,6 +529,7 @@ fn normalize_host(host: &str) -> String {
 pub(crate) struct KeptTlsZone {
     sessions: Arc<dyn rustls::server::StoresServerSessions>,
     ticketer: Arc<crate::tls_ticket::NginxTicketer>,
+    replay: Arc<crate::tls_session::ReplayCache>,
 }
 
 static KEPT_TLS_ZONES: std::sync::Mutex<Vec<(String, u32, Arc<KeptTlsZone>)>> =
@@ -545,6 +546,7 @@ fn kept_tls_zone(spec: &str, timeout_secs: u32) -> Result<Arc<KeptTlsZone>, rust
                     rustls::Error::General("cannot set up session ticket keys".into())
                 })?,
             ),
+            replay: Arc::new(crate::tls_session::ReplayCache::new()),
         }))
     };
     // Unit tests build many configurations in one process.
@@ -579,6 +581,32 @@ pub fn build_server_config(
     resumption: crate::config::SessionResumption,
     ticket_keys: Option<Vec<crate::tls_ticket::TicketKey>>,
 ) -> Result<Arc<ServerConfig>, rustls::Error> {
+    build_server_config_for_domain(
+        resolver,
+        protocols,
+        session_timeout_secs,
+        resumption,
+        ticket_keys,
+        crate::tls_session::TicketDomain::Tcp,
+        false,
+        false,
+    )
+}
+
+/// Build a rustls `ServerConfig` for either TCP TLS or QUIC (`domain`),
+/// configuring TLS 1.3 0-RTT (`early_data`) and single-use ticket anti-replay
+/// (`any_early_data` across the listen's servers).
+#[allow(clippy::too_many_arguments)]
+pub fn build_server_config_for_domain(
+    resolver: ServerNameResolver,
+    protocols: TlsVersionSet,
+    session_timeout_secs: Option<u32>,
+    resumption: crate::config::SessionResumption,
+    ticket_keys: Option<Vec<crate::tls_ticket::TicketKey>>,
+    domain: crate::tls_session::TicketDomain,
+    early_data: bool,
+    any_early_data: bool,
+) -> Result<Arc<ServerConfig>, rustls::Error> {
     let versions: Vec<&'static SupportedProtocolVersion> =
         match (protocols.tlsv1_2, protocols.tlsv1_3) {
             (true, true) => vec![&rustls::version::TLS13, &rustls::version::TLS12],
@@ -607,11 +635,12 @@ pub fn build_server_config(
         (Some(zone), true) => Some(kept_tls_zone(zone, timeout_secs)?),
         _ => None,
     };
-    cfg.session_storage = if cache {
+    let use_session_cache = cache || (any_early_data && tickets);
+    cfg.session_storage = if use_session_cache {
         Arc::new(crate::tls_session::ExpiringSessionStorage::new(
             match &kept {
-                Some(k) => k.sessions.clone(),
-                None => rustls::server::ServerSessionMemoryCache::new(4096)
+                Some(k) if domain == crate::tls_session::TicketDomain::Tcp => k.sessions.clone(),
+                _ => rustls::server::ServerSessionMemoryCache::new(8192)
                     as Arc<dyn rustls::server::StoresServerSessions>,
             },
             std::time::Duration::from_secs(timeout_secs as u64),
@@ -633,17 +662,65 @@ pub fn build_server_config(
             None => crate::tls_ticket::NginxTicketer::single(timeout_secs).map(Arc::new),
         }
         .ok_or_else(|| rustls::Error::General("cannot set up session ticket keys".into()))?;
-        cfg.ticketer = Arc::new(crate::tls_session::ExpiringTicketer::new(
-            inner,
-            timeout_secs,
-        ));
+        let mut ticketer =
+            crate::tls_session::ExpiringTicketer::new(inner, timeout_secs).with_domain(domain);
+        if any_early_data {
+            let replay = match &kept {
+                Some(k) => k.replay.clone(),
+                None => Arc::new(crate::tls_session::ReplayCache::new()),
+            };
+            ticketer = ticketer.with_anti_replay(replay);
+        }
+        cfg.ticketer = Arc::new(ticketer);
     } else if !cache {
         // Nothing to resume from: don't send TLS 1.3 tickets at all.
         cfg.send_tls13_tickets = 0;
     }
-    // Extend this list when HTTP/2 lands.
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    set_early_data(&mut cfg, domain, early_data);
+    cfg.alpn_protocols = match domain {
+        crate::tls_session::TicketDomain::Tcp => vec![b"http/1.1".to_vec()],
+        crate::tls_session::TicketDomain::Quic => vec![b"h3".to_vec()],
+    };
     Ok(Arc::new(cfg))
+}
+
+/// Disabled ticketer (`enabled() == false`) used when `ssl_early_data on` is
+/// active: `rustls` enforces RFC 8446 §8.1 single-use 0-RTT anti-replay by
+/// issuing `max_early_data_size` tickets only through stateful
+/// `session_storage` (`StoresServerSessions::take`) when `!ticketer.enabled()`.
+#[derive(Debug)]
+struct DisabledTicketer;
+
+impl rustls::server::ProducesTickets for DisabledTicketer {
+    fn enabled(&self) -> bool {
+        false
+    }
+    fn lifetime(&self) -> u32 {
+        0
+    }
+    fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// Configure TLS 1.3 0-RTT (`ssl_early_data`) on `cfg`.
+/// RFC 9001 §4.6.1 requires `max_early_data_size == 0xffff_ffff` for QUIC;
+/// TCP uses nginx/OpenSSL's 16 KiB bound, with 0.5-RTT server data enabled.
+pub fn set_early_data(cfg: &mut ServerConfig, domain: crate::tls_session::TicketDomain, on: bool) {
+    if on && cfg.session_storage.can_cache() {
+        cfg.ticketer = Arc::new(DisabledTicketer);
+        cfg.max_early_data_size = match domain {
+            crate::tls_session::TicketDomain::Tcp => 16 * 1024,
+            crate::tls_session::TicketDomain::Quic => u32::MAX,
+        };
+        cfg.send_half_rtt_data = true;
+    } else {
+        cfg.max_early_data_size = 0;
+        cfg.send_half_rtt_data = false;
+    }
 }
 
 /// The passwords of an `ssl_password_file` / `proxy_ssl_password_file`
@@ -793,6 +870,7 @@ pub fn with_context(
     };
     let builder =
         ServerConfig::builder_with_provider(provider).with_protocol_versions(&versions)?;
+    let has_verifier = verifier.is_some();
     let builder = match verifier {
         Some(verifier) => builder.with_client_cert_verifier(verifier),
         None => builder.with_no_client_auth(),
@@ -806,8 +884,13 @@ pub fn with_context(
     cfg.alpn_protocols = base.alpn_protocols.clone();
     cfg.key_log = base.key_log.clone();
     cfg.enable_secret_extraction = base.enable_secret_extraction;
-    cfg.max_early_data_size = base.max_early_data_size;
-    cfg.send_half_rtt_data = base.send_half_rtt_data;
+    // Client certificates arrive in the 1-RTT flight, so 0-RTT is off when verifying.
+    cfg.max_early_data_size = if has_verifier {
+        0
+    } else {
+        base.max_early_data_size
+    };
+    cfg.send_half_rtt_data = !has_verifier && base.send_half_rtt_data;
     cfg.send_tls13_tickets = base.send_tls13_tickets;
     cfg.require_ems = base.require_ems;
     cfg.time_provider = base.time_provider.clone();

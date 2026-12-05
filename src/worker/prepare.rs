@@ -137,6 +137,7 @@ fn prepare_http(cfg: HttpConfig) -> Result<&'static PreparedHttp, String> {
         uses_stderr_log,
         uses_stats,
         uses_metrics,
+        uses_wall_clock,
         runtime,
         error_logs: http_error_logs,
         log_formats,
@@ -163,6 +164,7 @@ fn prepare_http(cfg: HttpConfig) -> Result<&'static PreparedHttp, String> {
         aio,
         http2,
         http2_conf,
+        http3_conf,
         disable_symlinks,
         limit_rate,
         limit_rate_after,
@@ -184,10 +186,14 @@ fn prepare_http(cfg: HttpConfig) -> Result<&'static PreparedHttp, String> {
     // Group server blocks by listen address while preserving declaration
     // order both across listen buckets and within each bucket.
     // A `unix:` socket is its own address (#263).
-    type ListenKey = (SocketAddr, Option<std::path::PathBuf>);
+    type ListenKey = (SocketAddr, Option<std::path::PathBuf>, bool);
     let mut grouped: Vec<(ListenKey, Vec<Server>)> = Vec::new();
     for server in servers {
-        let key = (server.listen.addr, server.listen.unix.clone());
+        let key = (
+            server.listen.addr,
+            server.listen.unix.clone(),
+            server.listen.quic,
+        );
         if let Some((_, bucket)) = grouped.iter_mut().find(|(k, _)| *k == key) {
             bucket.push(server);
         } else {
@@ -293,7 +299,10 @@ fn prepare_http(cfg: HttpConfig) -> Result<&'static PreparedHttp, String> {
         underscores_in_headers: http_underscores_in_headers,
     };
     let mut listens: Vec<PreparedListen> = Vec::with_capacity(grouped.len());
-    for ((addr, unix), servers_for_addr) in grouped {
+    for ((addr, unix, is_quic), servers_for_addr) in grouped {
+        if is_quic && unix.is_some() {
+            return Err("unix-domain sockets do not support \"listen ... quic\"".to_string());
+        }
         let unix: Option<&'static Path> = unix.map(|p| &*crate::arena::leak(p.into_boxed_path()));
         // Snapshot the TLS-relevant fields up front: prepare_server consumes
         // each `Server`, and we want to feed the SNI resolver in the same
@@ -322,6 +331,10 @@ fn prepare_http(cfg: HttpConfig) -> Result<&'static PreparedHttp, String> {
             .iter()
             .map(|s| s.http2_conf.inherit(&http2_conf))
             .collect();
+        let server_h3: Vec<crate::config::Http3Conf> = servers_for_addr
+            .iter()
+            .map(|s| s.http3_conf.inherit(&http3_conf))
+            .collect();
         // The address's default server: `listen … default_server`, else
         // the first (ngx_http_add_addresses), for plain and TLS alike.
         let default_server = servers_for_addr
@@ -348,33 +361,49 @@ fn prepare_http(cfg: HttpConfig) -> Result<&'static PreparedHttp, String> {
             server.h2 = *h2;
         }
         let h2_by_sni = server_http2.iter().any(|&on| on != http2);
-        let tls = match build_listen_tls(addr, &tls_inputs, http2, h2_by_sni)? {
-            Some((acceptor, contexts)) => {
-                // How long a handshake's logged secrets may wait (#852).
-                if tls_inputs.iter().any(|i| i.ssl.ktls()) {
-                    for server in &servers {
-                        crate::ktls::note_handshake_timeout(server.timeouts.header);
-                    }
-                }
-                for ((server, context), input) in servers.iter_mut().zip(contexts).zip(&tls_inputs)
-                {
-                    server.tls_context = context;
-                    server.client_verify = input
-                        .ssl
-                        .client_verify
-                        .mode
-                        .unwrap_or(crate::config::VerifyClient::Off);
-                }
-                Some(acceptor)
+        let (tls, quic) = if is_quic {
+            for (server, input) in servers.iter_mut().zip(&tls_inputs) {
+                server.client_verify = input
+                    .ssl
+                    .client_verify
+                    .mode
+                    .unwrap_or(crate::config::VerifyClient::Off);
             }
-            None => None,
+            let idle_ms = servers[default_server].keepalive.idle_timeout_ms;
+            let prepared_quic =
+                build_listen_quic(addr, &tls_inputs, &server_h3, default_server, idle_ms)?;
+            (None, Some(prepared_quic))
+        } else {
+            let tls = match build_listen_tls(addr, &tls_inputs, http2, h2_by_sni)? {
+                Some((acceptor, contexts)) => {
+                    // How long a handshake's logged secrets may wait (#852).
+                    if tls_inputs.iter().any(|i| i.ssl.ktls()) {
+                        for server in &servers {
+                            crate::ktls::note_handshake_timeout(server.timeouts.header);
+                        }
+                    }
+                    for ((server, context), input) in
+                        servers.iter_mut().zip(contexts).zip(&tls_inputs)
+                    {
+                        server.tls_context = context;
+                        server.client_verify = input
+                            .ssl
+                            .client_verify
+                            .mode
+                            .unwrap_or(crate::config::VerifyClient::Off);
+                    }
+                    Some(acceptor)
+                }
+                None => None,
+            };
+            (tls, None)
         };
         let tls_contexts_by_sni = servers.iter().any(|s| s.tls_context.is_some());
         let client_verify = servers
             .iter()
             .any(|s| s.client_verify != crate::config::VerifyClient::Off);
         let h2_by_sni = h2_by_sni && tls.is_some();
-        let reject_handshake = (tls.is_some()
+        let reject_handshake = ((tls.is_some() || quic.is_some())
             && tls_inputs
                 .iter()
                 .any(|i| i.ssl.reject_handshake == Some(true)))
@@ -426,6 +455,7 @@ fn prepare_http(cfg: HttpConfig) -> Result<&'static PreparedHttp, String> {
             servers,
             default_server,
             tls,
+            quic,
             reject_handshake,
             proxy_protocol,
             http2_listen,
@@ -450,6 +480,7 @@ fn prepare_http(cfg: HttpConfig) -> Result<&'static PreparedHttp, String> {
         uses_request_body,
         uses_request_id,
         uses_stderr_log,
+        uses_wall_clock: uses_wall_clock || !canonical_access_logs.is_empty(),
         stats: uses_stats,
         metrics: super::metrics::finish(),
         body_temp: BodyTempDir::new(client_body_temp_path),
@@ -690,12 +721,17 @@ pub(crate) fn build_listen_tls(
         }
         None => None,
     };
-    let mut cfg = crate::tls_certs::build_server_config(
+    let default_early = default.ssl.early_data.unwrap_or(false);
+    let any_early = inputs.iter().any(|i| i.ssl.early_data == Some(true));
+    let mut cfg = crate::tls_certs::build_server_config_for_domain(
         resolver,
         protocols,
         session_timeout_secs,
         default.ssl.resumption.clone(),
         ticket_keys,
+        crate::tls_session::TicketDomain::Tcp,
+        default_early,
+        any_early,
     )
     .map_err(|e| format!("listen {addr}: cannot build TLS config: {e}"))?;
     // ALPN offers h2 first where HTTP/2 is on (#144), as
@@ -749,12 +785,14 @@ pub(crate) fn build_listen_tls(
              ({e}); load the \"tls\" kernel module"
         ));
     }
-    // The last: `ssl_conf_command Options KTLS` (#673).
+    let early_of = |input: &TlsServerInput| input.ssl.early_data.unwrap_or(false);
+    // The last two: `ssl_conf_command Options KTLS` (#673) and `ssl_early_data`.
     type ContextKey = (
         Option<usize>,
         crate::config::TlsVersionSet,
         bool,
         usize,
+        bool,
         bool,
     );
     let default_key: ContextKey = (
@@ -763,27 +801,40 @@ pub(crate) fn build_listen_tls(
         compress(default),
         policy_of(default),
         default.ssl.ktls(),
+        early_of(default),
     );
     let mut server_keys: Vec<ContextKey> = Vec::with_capacity(inputs.len());
     for input in inputs {
-        server_keys.push(if input.ssl.certs.is_empty() {
-            default_key
-        } else {
-            (
-                auth_of(input)?,
-                versions_of(input)?,
-                compress(input),
-                policy_of(input),
-                input.ssl.ktls(),
-            )
-        });
+        server_keys.push(
+            if input.ssl.certs.is_empty() && input.ssl.early_data.is_none() {
+                default_key
+            } else if input.ssl.certs.is_empty() {
+                (
+                    default_key.0,
+                    default_key.1,
+                    default_key.2,
+                    default_key.3,
+                    default_key.4,
+                    early_of(input),
+                )
+            } else {
+                (
+                    auth_of(input)?,
+                    versions_of(input)?,
+                    compress(input),
+                    policy_of(input),
+                    input.ssl.ktls(),
+                    early_of(input),
+                )
+            },
+        );
     }
     // The address's config is the default server's context; the others
     // are configs of their own, indexed in `contexts`.
-    let context_config = |(auth, versions, compressed, policy, ktls): ContextKey|
+    let context_config = |(auth, versions, compressed, policy, ktls, early): ContextKey|
      -> Result<Arc<rustls::ServerConfig>, String> {
-            if (auth, versions, compressed, policy, ktls)
-                == (None, protocols, compress(default), 0, false)
+            if (auth, versions, compressed, policy, ktls, early)
+                == (None, protocols, compress(default), 0, false, default_early)
             {
                 return Ok(cfg.clone());
             }
@@ -796,6 +847,11 @@ pub(crate) fn build_listen_tls(
             .map_err(|e| format!("listen {addr}: cannot build TLS config: {e}"))?;
             if let Some(config) = Arc::get_mut(&mut config) {
                 crate::tls_certs::compress_certificates(config, compressed);
+                crate::tls_certs::set_early_data(
+                    config,
+                    crate::tls_session::TicketDomain::Tcp,
+                    early && auth.is_none(),
+                );
                 // The traffic keys go to the kernel after the handshake,
                 // and the secrets for key updates with them (#852).
                 config.enable_secret_extraction = ktls;
@@ -834,6 +890,177 @@ pub(crate) fn build_listen_tls(
         }),
         contexts,
     )))
+}
+
+/// Build the per-listen `PreparedQuic` for a `listen … quic` UDP address.
+fn build_listen_quic(
+    addr: SocketAddr,
+    inputs: &[TlsServerInput],
+    server_h3: &[crate::config::Http3Conf],
+    default_server: usize,
+    idle_timeout_ms: Option<u64>,
+) -> Result<Arc<super::h3::PreparedQuic>, String> {
+    use crate::config::ServerNameSpec;
+
+    let default = &inputs[default_server];
+    let rejects = |i: &TlsServerInput| i.ssl.reject_handshake == Some(true);
+    if default.ssl.certs.is_empty()
+        && (!rejects(default) || inputs.iter().any(|i| i.ssl.certs.is_empty() && !rejects(i)))
+    {
+        return Err(format!(
+            "no \"ssl_certificate\" is defined for the \"listen ... quic\" directive \
+             (listen {addr})"
+        ));
+    }
+    let cipher_policy = |input: &TlsServerInput| {
+        crate::tls_ciphers::Policy::of(
+            input.ssl.ciphers.as_deref(),
+            input.ssl.prefer_server_ciphers,
+        )
+    };
+    let protocols = cipher_policy(default).versions(
+        default.ssl.protocols.unwrap_or_default(),
+        default.ssl.ciphers.as_deref(),
+        &mut |w| prepare_warning_once(w),
+    )?;
+    if !protocols.tlsv1_3 {
+        return Err(format!(
+            "\"listen ... quic\" requires TLSv1.3 in \"ssl_protocols\" (listen {addr})"
+        ));
+    }
+    let quic_protocols = crate::config::TlsVersionSet {
+        tlsv1_2: false,
+        tlsv1_3: true,
+    };
+    let session_timeout_secs = default
+        .ssl
+        .session_timeout_ms
+        .map(|ms| (ms / 1000).clamp(1, u32::MAX as u64) as u32);
+
+    let mut resolver = crate::tls_certs::ServerNameResolver::new();
+    let mut default_keys: Vec<crate::tls_certs::ServerKey> = Vec::new();
+    for (idx, input) in inputs.iter().enumerate() {
+        if input.ssl.certs.is_empty() {
+            continue;
+        }
+        let mut keys: Vec<crate::tls_certs::ServerKey> = Vec::with_capacity(input.ssl.certs.len());
+        let passwords = match &input.ssl.password_file {
+            Some(path) => crate::tls_certs::password_file(path)?,
+            None => Arc::from(Vec::new()),
+        };
+        for (cert, key) in input.ssl.certs.iter().zip(input.ssl.keys.iter()) {
+            keys.push(server_key(input, cert, key, &passwords)?);
+        }
+        let keys = crate::tls_certs::last_per_key_type(keys);
+        for name in &input.server_names {
+            for ck in &keys {
+                match name {
+                    ServerNameSpec::Exact(host) => resolver.add_exact(host, ck.clone()),
+                    ServerNameSpec::WildcardLeading { suffix, .. } => {
+                        resolver.add_wildcard(suffix, ck.clone());
+                    }
+                    ServerNameSpec::WildcardTrailing { head, .. } => {
+                        resolver.add_wildcard_trailing(head, ck.clone());
+                    }
+                    ServerNameSpec::Regex {
+                        pattern,
+                        case_insensitive,
+                        ..
+                    } => {
+                        let regex = crate::config::pcre::regex(pattern, *case_insensitive)
+                            .map_err(|e| format!("server_name regex \"{pattern}\": {e}"))?;
+                        resolver.add_regex(&regex, ck.clone());
+                    }
+                    ServerNameSpec::Empty => {}
+                }
+            }
+        }
+        if idx == default_server {
+            default_keys = keys;
+        }
+    }
+    resolver.set_default(default_keys);
+
+    let ticket_keys = match &default.ssl.resumption.ticket_keys {
+        Some(paths) => {
+            let mut keys = Vec::with_capacity(paths.len());
+            for path in paths {
+                let buf = std::fs::read(path).map_err(|e| {
+                    format!("open() \"{}\" failed ({})", path.display(), errno_text(&e))
+                })?;
+                crate::privileges::note_read(path);
+                keys.push(
+                    crate::tls_ticket::TicketKey::from_file_bytes(&buf)
+                        .ok_or_else(|| format!("\"{}\" must be 48 or 80 bytes", path.display()))?,
+                );
+            }
+            Some(keys)
+        }
+        None => None,
+    };
+
+    let default_auth = match client_auth_key(default)? {
+        Some(key) => Some(Arc::new(client_auth(&key)?)),
+        None => None,
+    };
+    let default_early = default.ssl.early_data.unwrap_or(false) && default_auth.is_none();
+    let any_early = inputs.iter().any(|i| i.ssl.early_data == Some(true));
+    let mut cfg = crate::tls_certs::build_server_config_for_domain(
+        resolver,
+        quic_protocols,
+        session_timeout_secs,
+        default.ssl.resumption.clone(),
+        ticket_keys,
+        crate::tls_session::TicketDomain::Quic,
+        default_early,
+        any_early,
+    )
+    .map_err(|e| format!("listen {addr}: cannot build QUIC TLS config: {e}"))?;
+
+    let policy = cipher_policy(default);
+    if default_auth.is_some() || policy != crate::tls_ciphers::Policy::default() {
+        cfg = crate::tls_certs::with_context(
+            &cfg,
+            quic_protocols,
+            default_auth.map(|a| a.verifier(crate::tls_certs::active_provider())),
+            &policy,
+        )
+        .map_err(|e| format!("listen {addr}: cannot build QUIC TLS config: {e}"))?;
+    }
+    if let Some(c) = Arc::get_mut(&mut cfg) {
+        c.alpn_protocols = vec![b"h3".to_vec()];
+        if default.ssl.certificate_compression.unwrap_or(false) {
+            crate::tls_certs::compress_certificates(c, true);
+        }
+        crate::tls_certs::set_early_data(c, crate::tls_session::TicketDomain::Quic, default_early);
+    }
+
+    let mut merged_conf = server_h3[default_server].clone();
+    for conf in server_h3 {
+        merged_conf = merged_conf.inherit(conf);
+    }
+    let host_key_bytes = match &merged_conf.host_key {
+        Some(path) => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                format!("open() \"{}\" failed ({})", path.display(), errno_text(&e))
+            })?;
+            crate::privileges::note_read(path);
+            Some(bytes)
+        }
+        None => None,
+    };
+    let server_http3: Box<[bool]> = server_h3
+        .iter()
+        .map(|c| c.enabled.unwrap_or(true))
+        .collect();
+    super::h3::PreparedQuic::build(
+        cfg,
+        &merged_conf,
+        idle_timeout_ms,
+        host_key_bytes.as_deref(),
+        server_http3,
+    )
+    .map_err(|e| format!("listen {addr}: {e}"))
 }
 
 /// What makes a stapling certificate: the files, the server's stapling
@@ -3340,6 +3567,7 @@ fn request_constant(parts: &[ValuePart]) -> bool {
                 | Variable::Request
                 | Variable::ServerProtocol
                 | Variable::Http2
+                | Variable::Http3
                 | Variable::SslProtocol
                 | Variable::SslCipher
                 | Variable::SslCiphers
@@ -4668,8 +4896,33 @@ pub(crate) fn build_regex_location(
         .unwrap_or(server.expires);
     let chunked_transfer_encoding =
         location_chunked_transfer_encoding.unwrap_or(server.chunked_transfer_encoding);
+    let limit_req = prepare_limit_req(location_limit_req.inherit(server.limit_req))?;
+    let limit_conn = prepare_limit_conn(location_limit_conn.inherit(server.limit_conn))?;
+    let literal_headers = |hs: &[PreparedAddHeader]| {
+        hs.iter().all(|h| {
+            h.value
+                .iter()
+                .all(|p| matches!(p, PreparedValuePart::Literal(_)))
+        })
+    };
+    let has_named_captures = regex.capture_names().flatten().next().is_some();
+    let needs_captures = regex.captures_len() > 1
+        && (has_named_captures
+            || !rewrite_program.is_empty()
+            || !matches!(
+                handler,
+                PreparedHandler::Return(PreparedReturn::Static(..), _)
+            )
+            || !literal_headers(add_headers)
+            || !literal_headers(add_trailers)
+            || !error_pages.is_empty()
+            || limit_except.is_some()
+            || post_action.is_some()
+            || limit_req.is_some()
+            || limit_conn.is_some());
     Ok(PreparedRegexLocation {
         regex,
+        needs_captures,
         set_pattern: set_pattern(&pattern, case_insensitive),
         handler,
         rewrite_program,
@@ -4700,8 +4953,8 @@ pub(crate) fn build_regex_location(
         expires,
         chunked_transfer_encoding,
         redirect: redirect.policy(),
-        limit_req: prepare_limit_req(location_limit_req.inherit(server.limit_req))?,
-        limit_conn: prepare_limit_conn(location_limit_conn.inherit(server.limit_conn))?,
+        limit_req,
+        limit_conn,
         timeouts: crate::arena::leak(Box::new(PreparedClientTimeouts::resolve(
             location_client_timeouts.inherit(server.client_timeouts),
         ))),

@@ -204,23 +204,23 @@ opened, a port that can't be bound. Run `--compat` where ruxen will run.
 
 ### HTTP/3 and QUIC
 
-`listen … quic`, `http3`, `quic_*`.
+`listen … quic`, `http3`, `http3_hq`, `quic_*`.
 
-- **ruxen:** no HTTP/3. A `quic` listen is ignored (no socket at all), and
-  the other directives have nothing to apply to. The TCP listens serve
-  HTTP/1.1 and HTTP/2; a server whose only listens are `quic` can't be
-  reached.
-- **Matters:** clients that came by HTTP/3 use TCP. An `Alt-Svc: h3=…`
-  header you add makes them try UDP first, then fall back.
-- **Do:** remove the `Alt-Svc` header while ruxen answers.
-- **Issue:** none; HTTP/3 is in the 1.0 phase of [`ROADMAP.md`](../ROADMAP.md).
+- **ruxen:** serves HTTP/3 over QUIC (`listen … quic`, ALPN `h3`, `$http3`,
+  `http3_max_concurrent_streams`, `http3_stream_buffer_size`, `quic_retry`,
+  `quic_gso`, `quic_bpf`, `quic_host_key`, `quic_active_connection_id_limit`,
+  and QUIC 0-RTT when `ssl_early_data on`). Only `http3_hq on` (HTTP/0.9
+  interop test transport over QUIC) is not implemented and is ignored.
+- **Matters:** only for QUIC interop test runners using `hq-interop`.
+- **Do:** nothing for production HTTP/3 traffic.
 
 ### `ssl_early_data on`
 
-- **ruxen:** doesn't accept TLS 1.3 early data (0-RTT): a resumed client
-  sends its first request after the handshake. `$ssl_early_data` is empty.
-- **Matters:** one round trip on resumed connections; nothing breaks.
-- **Do:** nothing.
+- **ruxen:** supported on both TLS 1.3 over TCP and HTTP/3 over QUIC, with
+  single-use session ticket anti-replay (RFC 8446 §8.1) shared across workers
+  and reloads, and `$ssl_early_data` expanding to `"1"` for 0-RTT requests.
+- **Do:** as in nginx, pass `proxy_set_header Early-Data $ssl_early_data;` to
+  upstreams that reject non-idempotent 0-RTT requests with 425 Too Early.
 
 ### `ssl_conf_command`
 

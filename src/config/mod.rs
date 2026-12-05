@@ -25,6 +25,7 @@ mod lexer;
 mod parse_access;
 mod parse_gzip;
 mod parse_http2;
+mod parse_http3;
 mod parse_limit_conn;
 mod parse_limit_req;
 mod parse_location;
@@ -40,6 +41,7 @@ pub use ast::*;
 pub use error::*;
 pub use parse_gzip::{GzipConf, GzipStatic, proxied as gzip_proxied};
 pub use parse_http2::Http2Conf;
+pub use parse_http3::Http3Conf;
 pub use parse_limit_conn::{LimitConnConf, LimitConnZoneDef};
 pub use parse_limit_req::{LimitReqConf, LimitReqZoneDef};
 pub use values::{SSL_SESSION_ID_USED, parse_value_with_vars};
@@ -280,6 +282,7 @@ fn parse_lexer_inner(lx: &mut Lexer) -> Result<HttpConfig, Error> {
     http.uses_stderr_log = values::stderr_log_used();
     http.uses_stats = values::stats_used();
     http.uses_metrics = values::metrics_used();
+    http.uses_wall_clock = values::wall_clock_used();
     http.warnings.extend(check_variable_references()?);
     http.runtime = runtime;
     http.dump_files = lx.take_dump_files();
@@ -292,6 +295,7 @@ pub(crate) fn parse_http_block(lx: &mut Lexer) -> Result<HttpConfig, Error> {
     let mut proxy = ProxyConf::default();
     let mut gzip = GzipConf::default();
     let mut http2_conf = Http2Conf::default();
+    let mut http3_conf = Http3Conf::default();
     let mut limit_req = LimitReqConf::default();
     let mut limit_req_zones: Vec<LimitReqZoneDef> = Vec::new();
     let mut limit_conn = LimitConnConf::default();
@@ -359,6 +363,7 @@ pub(crate) fn parse_http_block(lx: &mut Lexer) -> Result<HttpConfig, Error> {
     let mut ssl_session_timeout_ms: Option<u64> = None;
     let mut ssl_reject_handshake: Option<bool> = None;
     let mut ssl_certificate_compression: Option<bool> = None;
+    let mut ssl_early_data: Option<bool> = None;
     let mut ssl_certificate_cache_seen = false;
     let mut resumption = SessionResumption::default();
     let mut client_verify = ClientVerifyConf::default();
@@ -371,17 +376,6 @@ pub(crate) fn parse_http_block(lx: &mut Lexer) -> Result<HttpConfig, Error> {
         if args.is_empty() {
             return match term {
                 Terminator::BlockClose => {
-                    // Every listen was `quic` (#593): nginx would serve
-                    // QUIC only, ruxen serves nothing; say so.
-                    if servers.is_empty()
-                        && warnings.iter().any(|w| w.starts_with(QUIC_LISTEN_IGNORED))
-                    {
-                        warnings.push(
-                            "no TCP listen is left (\"quic\" listens are ignored): \
-                             no connections will be accepted"
-                                .into(),
-                        );
-                    }
                     // `resolve` servers take http's resolver unless their
                     // block has one (ngx_http_upstream_init_round_robin).
                     for u in &mut upstreams {
@@ -478,6 +472,8 @@ pub(crate) fn parse_http_block(lx: &mut Lexer) -> Result<HttpConfig, Error> {
                         ssl.reject_handshake = ssl.reject_handshake.or(ssl_reject_handshake);
                         ssl.certificate_compression =
                             ssl.certificate_compression.or(ssl_certificate_compression);
+                        ssl.early_data = ssl.early_data.or(ssl_early_data);
+                        server.http3_conf = server.http3_conf.inherit(&http3_conf);
                         ssl.client_verify =
                             std::mem::take(&mut ssl.client_verify).inherit(&client_verify);
                         if ssl.password_file.is_none() {
@@ -517,11 +513,13 @@ pub(crate) fn parse_http_block(lx: &mut Lexer) -> Result<HttpConfig, Error> {
                         uses_stderr_log: false,
                         uses_stats: false,
                         uses_metrics: false,
+                        uses_wall_clock: false,
                         client_body_temp_path,
                         sendfile,
                         aio,
                         http2,
                         http2_conf,
+                        http3_conf,
                         disable_symlinks,
                         limit_rate,
                         limit_rate_after,
@@ -807,10 +805,13 @@ pub(crate) fn parse_http_block(lx: &mut Lexer) -> Result<HttpConfig, Error> {
                     .get_or_insert_with(Vec::new)
                     .push((name.clone(), value.clone()));
             }
-            (
-                "ssl_buffer_size" | "ssl_dhparam" | "ssl_ecdh_curve" | "ssl_early_data",
-                Terminator::Semi,
-            ) => {
+            ("ssl_early_data", Terminator::Semi) => {
+                if ssl_early_data.is_some() {
+                    return Err(Error::Duplicate("ssl_early_data"));
+                }
+                ssl_early_data = Some(parse_on_off_args(&args[1..], "ssl_early_data")?);
+            }
+            ("ssl_buffer_size" | "ssl_dhparam" | "ssl_ecdh_curve", Terminator::Semi) => {
                 warn_ignored_tls_policy(&args, &mut warnings);
                 // ssl_ecdh_curve says so in its warning already.
                 if args[0] != "ssl_ecdh_curve" {
@@ -857,7 +858,16 @@ pub(crate) fn parse_http_block(lx: &mut Lexer) -> Result<HttpConfig, Error> {
                 | "ssl_reject_handshake"
                 | "ssl_certificate_compression"
                 | "ssl_certificate_cache"
-                | "ssl_conf_command",
+                | "ssl_conf_command"
+                | "http3"
+                | "http3_hq"
+                | "http3_max_concurrent_streams"
+                | "http3_stream_buffer_size"
+                | "quic_active_connection_id_limit"
+                | "quic_retry"
+                | "quic_gso"
+                | "quic_bpf"
+                | "quic_host_key",
                 _,
             ) => {
                 return Err(Error::WrongTerminator {
@@ -1082,6 +1092,9 @@ pub(crate) fn parse_http_block(lx: &mut Lexer) -> Result<HttpConfig, Error> {
             (name, Terminator::Semi) if Http2Conf::takes(name) => {
                 http2_conf.parse(&args, &mut warnings)?
             }
+            (name, Terminator::Semi) if Http3Conf::takes(name) => {
+                http3_conf.parse(lx, &args, lx.conf_prefix())?
+            }
             (name, Terminator::Semi) if LimitReqConf::takes(name) => limit_req.parse(&args)?,
             (name, Terminator::Semi) if LimitConnConf::takes(name) => limit_conn.parse(&args)?,
             ("limit_conn_zone", Terminator::Semi) => {
@@ -1222,19 +1235,6 @@ pub(crate) const IGNORED_STMT: &[&str] = &[
     "ssi_silent_errors",
     "ssi_types",
     "override_charset",
-    // HTTP/3 (nginx ≥ 1.25): ruxen has none, and its `listen … quic` is
-    // ignored with a warning already, so these settings have nothing to
-    // apply to. Accepted so a config written for nginx with HTTP/3 starts
-    // and serves HTTP/1.1 and HTTP/2 on its TCP listeners.
-    "http3",
-    "http3_hq",
-    "http3_max_concurrent_streams",
-    "http3_stream_buffer_size",
-    "quic_active_connection_id_limit",
-    "quic_bpf",
-    "quic_gso",
-    "quic_host_key",
-    "quic_retry",
 ];
 
 thread_local! {
@@ -1681,7 +1681,7 @@ fn warn_ssl_without_ssl_listen(servers: &[Server], mut warnings: Vec<String>) ->
     let ignored = servers.iter().any(|s| {
         !s.ssl_directives.is_empty()
             && !servers.iter().any(|other| {
-                other.listen.ssl
+                (other.listen.ssl || other.listen.quic)
                     && s.ssl_directives.iter().any(|(addr, unix)| {
                         other.listen.addr == *addr && other.listen.unix == *unix
                     })
@@ -2598,57 +2598,51 @@ mod tests {
     }
 
     #[test]
-    fn listen_quic_opens_no_socket() {
-        // #593: nginx opens a UDP socket for `quic`; ruxen has no HTTP/3 and
-        // must not open a TCP one in its place. A server whose listens are
-        // all `quic` doesn't get the default `*:80` either.
-        let cfg =
-            parse("http { server { listen 127.0.0.1:28099 quic; location / { return 200 x; } } }")
-                .unwrap();
-        assert!(cfg.servers.is_empty(), "{:?}", cfg.servers);
-        assert_eq!(
-            cfg.warnings,
-            [
-                QUIC_LISTEN_IGNORED.to_string(),
-                "no TCP listen is left (\"quic\" listens are ignored): no connections will be \
-                 accepted"
-                    .to_string(),
-            ]
-        );
-        // The usual pair keeps its TLS socket; one warning per line, also
-        // for a port range.
+    fn listen_quic_parses_udp_listeners() {
         let cfg = parse(
-            "http { server { listen 127.0.0.1:443 ssl; listen 127.0.0.1:443 quic reuseport;
-                             listen 127.0.0.1:8000-8003 quic;
-                             ssl_certificate a.pem; ssl_certificate_key a.key; } }",
+            "http { server { listen 127.0.0.1:28099 quic; \
+             ssl_certificate a.pem; ssl_certificate_key a.key; \
+             location / { return 200 x; } } }",
         )
         .unwrap();
         assert_eq!(cfg.servers.len(), 1);
-        assert_eq!(cfg.servers[0].listen.addr.port(), 443);
-        assert!(cfg.servers[0].listen.ssl);
-        assert_eq!(
-            cfg.warnings,
-            [
-                QUIC_LISTEN_IGNORED.to_string(),
-                QUIC_LISTEN_IGNORED.to_string()
-            ]
-        );
+        assert!(cfg.servers[0].listen.quic);
+        assert!(!cfg.servers[0].listen.ssl);
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+
+        // `listen 443 ssl; listen 443 quic;` expands to one TCP TLS and one UDP QUIC entry.
+        let cfg = parse(
+            "http { server { listen 127.0.0.1:443 ssl; listen 127.0.0.1:443 quic reuseport;
+                             listen 127.0.0.1:8000-8001 quic;
+                             ssl_certificate a.pem; ssl_certificate_key a.key; } }",
+        )
+        .unwrap();
+        assert_eq!(cfg.servers.len(), 4);
+        assert!(cfg.servers[0].listen.ssl && !cfg.servers[0].listen.quic);
+        assert!(cfg.servers[1].listen.quic && cfg.servers[1].listen.reuseport);
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
     }
 
     #[test]
-    fn http3_directives_are_accepted_without_effect() {
-        // A config written for nginx with HTTP/3 starts; its TCP listen
-        // serves as before, and only the `quic` listen warns.
+    fn http3_and_early_data_directives_parse_and_inherit() {
         let cfg = parse(
-            "http { quic_retry on; quic_gso on; http3_stream_buffer_size 64k;
+            "http { quic_retry on; quic_gso on; http3_stream_buffer_size 64k; ssl_early_data on;
                     server { listen 127.0.0.1:443 ssl; listen 127.0.0.1:443 quic reuseport;
-                             http3 on; http3_hq off; http3_max_concurrent_streams 128;
-                             quic_active_connection_id_limit 2; quic_host_key k.key;
+                             http3 on; http3_hq off; http3_max_concurrent_streams 256;
+                             quic_active_connection_id_limit 4; quic_host_key k.key;
                              ssl_certificate a.pem; ssl_certificate_key a.key; } }",
         )
         .unwrap();
-        assert_eq!(cfg.servers.len(), 1);
-        assert_eq!(cfg.warnings, [QUIC_LISTEN_IGNORED.to_string()]);
+        assert_eq!(cfg.servers.len(), 2);
+        assert_eq!(cfg.servers[0].ssl.early_data, Some(true));
+        assert_eq!(cfg.servers[1].http3_conf.retry, Some(true));
+        assert_eq!(cfg.servers[1].http3_conf.gso, Some(true));
+        assert_eq!(cfg.servers[1].http3_conf.max_concurrent_streams, Some(256));
+        assert_eq!(
+            cfg.servers[1].http3_conf.active_connection_id_limit,
+            Some(4)
+        );
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
     }
 
     #[test]
@@ -5353,15 +5347,12 @@ mod tests {
         assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
         // A variable nginx has and ruxen doesn't: loads, with a warning.
         let cfg = parse(
-            "http { server { listen 80; location / { add_header X $tcpinfo_rtt$ssl_early_data; return 204; } } }",
+            "http { server { listen 80; location / { add_header X $tcpinfo_rtt$ssl_early_data$http3; return 204; } } }",
         )
         .unwrap();
         assert_eq!(
             cfg.warnings,
-            [
-                "variable \"$tcpinfo_rtt\" is not supported yet and is always empty",
-                "variable \"$ssl_early_data\" is not supported yet and is always empty",
-            ]
+            ["variable \"$tcpinfo_rtt\" is not supported yet and is always empty"]
         );
     }
 

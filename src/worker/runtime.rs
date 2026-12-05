@@ -2610,6 +2610,7 @@ pub fn run(
     listeners: super::listeners::WorkerListeners,
     ring_entries: u32,
 ) {
+    let worker_id = listeners.worker_id;
     let unshared = unshare_fd_table();
     let adopted = match super::listeners::adopt(listeners, unshared) {
         Ok(adopted) => adopted,
@@ -2653,11 +2654,16 @@ pub fn run(
         let mut listeners = Vec::with_capacity(http.listens.len());
         // `listen unix:` sockets (#263).
         let mut unix_listeners = Vec::new();
+        // `listen … quic` UDP sockets.
+        let mut quic_listeners = Vec::new();
         for (listen_index, fd) in adopted {
             let prepared = &http.listens[listen_index];
             let made = if prepared.unix.is_some() {
                 monoio::net::UnixListener::from_std(std::os::unix::net::UnixListener::from(fd))
                     .map(|l| unix_listeners.push((listen_index, l)))
+            } else if prepared.quic.is_some() {
+                monoio::net::udp::UdpSocket::from_std(std::net::UdpSocket::from(fd))
+                    .map(|u| quic_listeners.push((listen_index, u)))
             } else {
                 TcpListener::from_std(std::net::TcpListener::from(fd))
                     .map(|l| listeners.push((listen_index, l)))
@@ -2694,7 +2700,7 @@ pub fn run(
             });
         }
 
-        if listeners.len() == 1 && unix_listeners.is_empty() {
+        if listeners.len() == 1 && unix_listeners.is_empty() && quic_listeners.is_empty() {
             // Single-listen fast path: keep the accept loop in this top-level
             // task (the pre-m36 shape) to avoid an extra scheduler hop on
             // every accepted connection.
@@ -2743,7 +2749,8 @@ pub fn run(
                 }
             }
         } else {
-            let mut accepting = Vec::with_capacity(listeners.len() + unix_listeners.len());
+            let mut accepting =
+                Vec::with_capacity(listeners.len() + unix_listeners.len() + quic_listeners.len());
             for (listen_index, listener) in listeners {
                 accepting.push(monoio::spawn(run_listener(
                     listener,
@@ -2755,6 +2762,15 @@ pub fn run(
             for (listen_index, listener) in unix_listeners {
                 accepting.push(monoio::spawn(run_unix_listener(
                     listener,
+                    listen_index,
+                    http,
+                    state,
+                )));
+            }
+            for (listen_index, udp) in quic_listeners {
+                accepting.push(monoio::spawn(super::h3::run_quic_listener(
+                    udp,
+                    worker_id,
                     listen_index,
                     http,
                     state,
@@ -2896,19 +2912,19 @@ fn may_lock_memory() -> bool {
         .is_some_and(|caps| caps & (1 << CAP_IPC_LOCK) != 0)
 }
 
-/// Set once the kernel refused `IORING_SETUP_DEFER_TASKRUN` (it came in
-/// Linux 6.1): the workers build plain rings from then on.
-static PLAIN_RINGS: AtomicBool = AtomicBool::new(false);
+/// Ring feature tier selected once per process (`0` = full Linux 6.1+ flags
+/// `SINGLE_ISSUER | COOP_TASKRUN | TASKRUN_FLAG | DEFER_TASKRUN | SUBMIT_ALL`,
+/// `1` = `SINGLE_ISSUER | DEFER_TASKRUN | SUBMIT_ALL`, `2` = plain ring).
+static RING_TIER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The worker's io_uring runtime, with a ring of `entries`. On ENOMEM (the
 /// limit is shared with the user's other processes, and the rings of
 /// workers a reload retired are freed some time after) a smaller ring,
 /// with one `[warn]` per process.
 ///
-/// The ring is `SINGLE_ISSUER | DEFER_TASKRUN`: the kernel runs the
-/// completion work when the worker asks for completions, rather than
-/// interrupting it for each one. The worker builds its runtime on its own
-/// thread and is the only one that submits, which `SINGLE_ISSUER` requires.
+/// The ring enables `SINGLE_ISSUER | COOP_TASKRUN | TASKRUN_FLAG |
+/// DEFER_TASKRUN | SUBMIT_ALL` (with automatic fallback on older kernels)
+/// plus a 4x completion queue (`setup_cqsize` + `setup_clamp`).
 fn io_uring_runtime(
     http: &PreparedHttp,
     entries: u32,
@@ -2921,13 +2937,27 @@ fn io_uring_runtime(
         .peekable();
     let mut size = sizes.next().unwrap_or(entries);
     loop {
-        let deferred = !PLAIN_RINGS.load(Ordering::Relaxed);
+        let tier = RING_TIER.load(Ordering::Relaxed);
         let mut builder = RuntimeBuilder::<monoio::IoUringDriver>::new()
             .enable_timer()
             .with_entries(size);
-        if deferred {
+        if tier == 0 {
             let mut ring = io_uring::IoUring::builder();
-            ring.setup_single_issuer().setup_defer_taskrun();
+            ring.setup_cqsize(size.saturating_mul(4))
+                .setup_clamp()
+                .setup_submit_all()
+                .setup_coop_taskrun()
+                .setup_taskrun_flag()
+                .setup_single_issuer()
+                .setup_defer_taskrun();
+            builder = builder.uring_builder(ring);
+        } else if tier == 1 {
+            let mut ring = io_uring::IoUring::builder();
+            ring.setup_cqsize(size.saturating_mul(4))
+                .setup_clamp()
+                .setup_submit_all()
+                .setup_single_issuer()
+                .setup_defer_taskrun();
             builder = builder.uring_builder(ring);
         }
         match builder.build() {
@@ -2946,8 +2976,8 @@ fn io_uring_runtime(
                 }
                 return Ok(rt);
             }
-            Err(e) if deferred && e.raw_os_error() == Some(libc::EINVAL) => {
-                PLAIN_RINGS.store(true, Ordering::Relaxed);
+            Err(e) if tier < 2 && e.raw_os_error() == Some(libc::EINVAL) => {
+                RING_TIER.store(tier + 1, Ordering::Relaxed);
             }
             Err(e) if e.raw_os_error() == Some(libc::ENOMEM) && sizes.peek().is_some() => {
                 size = sizes.next().unwrap_or(size);
@@ -3688,6 +3718,97 @@ pub(crate) fn listen_socket(
     Ok(socket)
 }
 
+/// Claim `listen … quic` UDP addresses before workers bind with `SO_REUSEPORT`.
+pub(crate) fn claim_udp_addresses(listens: &[&PreparedListen]) -> Result<(), String> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    for tries in (0..5).rev() {
+        let mut busy = false;
+        for prepared in listens.iter().filter(|l| !l.socket.reuseport) {
+            let addr = prepared.addr;
+            let domain = if addr.is_ipv6() {
+                Domain::IPV6
+            } else {
+                Domain::IPV4
+            };
+            let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+                .map_err(|e| format!("socket() {addr} failed ({})", errno_text(&e)))?;
+            let _ = socket.set_reuse_address(true);
+            if addr.is_ipv6() {
+                let _ = socket.set_only_v6(prepared.socket.ipv6only);
+            }
+            match socket.bind(&addr.into()) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EADDRINUSE) => {
+                    eprintln!(
+                        "ruxen: [emerg] bind() to {addr} failed ({})",
+                        errno_text(&e)
+                    );
+                    busy = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if !busy {
+            return Ok(());
+        }
+        if tries > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    Err("still could not bind()".to_string())
+}
+
+/// Bind one `SO_REUSEPORT` UDP socket for `listen … quic`.
+pub(crate) fn quic_socket(
+    http: &PreparedHttp,
+    prepared: &PreparedListen,
+) -> std::io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let addr = prepared.addr;
+    let o = &prepared.socket;
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_nonblocking(true)?;
+    socket.set_reuse_port(true)?;
+    socket.set_reuse_address(true)?;
+    if addr.is_ipv6()
+        && let Err(e) = socket.set_only_v6(o.ipv6only)
+    {
+        listen_alert(
+            http,
+            prepared,
+            format!("IPV6_V6ONLY, {}", o.ipv6only as i32),
+            e,
+        );
+    }
+    socket.bind(&addr.into())?;
+    set_udp_listen_options(http, prepared, &socket);
+    Ok(socket)
+}
+
+pub(crate) fn set_udp_listen_options(
+    http: &PreparedHttp,
+    prepared: &PreparedListen,
+    socket: &socket2::Socket,
+) {
+    let o = &prepared.socket;
+    let alert = |what: String, e| listen_alert(http, prepared, what, e);
+    if let Some(n) = o.rcvbuf
+        && let Err(e) = socket.set_recv_buffer_size(n)
+    {
+        alert(format!("SO_RCVBUF, {n}"), e);
+    }
+    if let Some(n) = o.sndbuf
+        && let Err(e) = socket.set_send_buffer_size(n)
+    {
+        alert(format!("SO_SNDBUF, {n}"), e);
+    }
+}
+
 fn listen_alert(http: &PreparedHttp, prepared: &PreparedListen, what: String, e: std::io::Error) {
     write_worker_log(
         http.error_logs,
@@ -4083,7 +4204,10 @@ thread_local! {
 }
 
 /// Sets kept per worker; beyond that, finished connections free theirs.
-const CONN_BUFS_KEPT: usize = 64;
+/// Sized to cover burst HTTP/2 and HTTP/3 stream concurrency (e.g. 128–512
+/// streams across active connections) without page-allocating zeroed `READ_BUF`
+/// buffers per stream.
+const CONN_BUFS_KEPT: usize = 512;
 /// A scratch buffer that grew past this (a large response) isn't kept.
 const CONN_SCRATCH_KEEP: usize = 64 * 1024;
 /// What an idle connection keeps of its scratch buffer: room for a head.
@@ -4161,7 +4285,7 @@ fn worker_clients() -> usize {
     WORKER_CONNS.with(|w| w.clients.get())
 }
 
-fn connection_started() {
+pub(crate) fn connection_started() {
     WORKER_CONNS.with(|w| w.clients.set(w.clients.get() + 1));
 }
 
@@ -5461,10 +5585,7 @@ pub(crate) async fn handle<S: ConnIo>(
             // request's runs from the accept.
             // When the current request's header must be complete; set on the
             // first read for it, cleared once the request is handled.
-            let mut header_deadline = match first_head_due.take() {
-                Some(due) => Some(monoio::time::Instant::from_std(due)),
-                None => (filled > 0).then(|| monoio::time::Instant::now() + timeouts.header),
-            };
+            let mut header_deadline = first_head_due.take().map(monoio::time::Instant::from_std);
 
             let mut read_start: usize = 0; // first unread byte of the current request
             // The first bytes came with the idle wait: parse before reading.
@@ -5845,8 +5966,11 @@ pub(crate) async fn handle<S: ConnIo>(
                             let keep_alive = req.keep_alive && refuse.is_none();
                             // `as u64` saturates only at ~584k years of uptime;
                             // the explicit clamp would be unreachable.
-                            let connection_time_us = connection_start.elapsed().as_micros() as u64;
-                            let request_time_us = request_start.elapsed().as_micros() as u64;
+                            let connection_time_us = request_start
+                                .saturating_duration_since(connection_start)
+                                .as_micros()
+                                as u64;
+                            let request_time_us = 0u64;
                             // `read_start > 0` ⇒ a previous request on this
                             // connection already consumed bytes from this read
                             // buffer ⇒ pipelined. Matches nginx's `r->pipeline`
@@ -6403,11 +6527,14 @@ pub(crate) async fn handle<S: ConnIo>(
                                 Some(block) => block + body_len,
                                 None => req.consumed as u64 + request_body_len,
                             };
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default();
-                            let epoch_secs = now.as_secs();
-                            let epoch_ms = (now.subsec_millis() as u16) % 1000;
+                            let (epoch_secs, epoch_ms) = if http.uses_wall_clock {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default();
+                                (now.as_secs(), (now.subsec_millis() as u16) % 1000)
+                            } else {
+                                (0, 0)
+                            };
 
                             let mut ctx = request_ctx!(
                                 &body_vec,
@@ -6825,9 +6952,13 @@ pub(crate) async fn handle<S: ConnIo>(
                                 Response::ProxyStream(mut body) => {
                                     let head = std::mem::take(&mut body.head);
                                     if head.capacity() > scratch.capacity() {
-                                        *scratch = head;
+                                        super::response::give_buf(std::mem::replace(
+                                            &mut *scratch,
+                                            head,
+                                        ));
                                     } else {
                                         scratch.extend_from_slice(&head);
+                                        super::response::give_buf(head);
                                     }
                                     proxy_body = Some(body);
                                     None

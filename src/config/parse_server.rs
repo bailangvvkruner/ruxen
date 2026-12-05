@@ -8,10 +8,6 @@ use super::*;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-/// The `[warn]` for a `listen … quic` line, which opens no socket (#593).
-pub(crate) const QUIC_LISTEN_IGNORED: &str = "the \"quic\" parameter of the \"listen\" directive \
-     is not supported (ruxen has no HTTP/3), the listen is ignored";
-
 /// One `server {}` block, with only its own settings: the http-level ones
 /// are merged in once the whole `http {}` block is read
 /// (`parse_http_block`), as nginx's `ngx_http_merge_servers` does, so a
@@ -32,6 +28,7 @@ pub(crate) fn parse_server_block(
     let mut ssl_session_timeout_ms: Option<u64> = None;
     let mut ssl_reject_handshake: Option<bool> = None;
     let mut ssl_certificate_compression: Option<bool> = None;
+    let mut ssl_early_data: Option<bool> = None;
     let mut ssl_certificate_cache_seen = false;
     let mut resumption = SessionResumption::default();
     let mut client_verify = ClientVerifyConf::default();
@@ -80,6 +77,7 @@ pub(crate) fn parse_server_block(
     let mut aio: Option<Aio> = None;
     let mut http2: Option<bool> = None;
     let mut http2_conf = Http2Conf::default();
+    let mut http3_conf = Http3Conf::default();
     let mut client_body_temp_path: Option<TempPath> = None;
     let mut disable_symlinks: Option<DisableSymlinks> = None;
     let mut limit_rate: Option<Vec<ValuePart>> = None;
@@ -127,6 +125,7 @@ pub(crate) fn parse_server_block(
                         session_timeout_ms: ssl_session_timeout_ms,
                         reject_handshake: ssl_reject_handshake,
                         certificate_compression: ssl_certificate_compression,
+                        early_data: ssl_early_data,
                         resumption,
                         client_verify,
                         password_file: ssl_password_file,
@@ -189,6 +188,7 @@ pub(crate) fn parse_server_block(
                         aio: aio.clone(),
                         http2,
                         http2_conf,
+                        http3_conf,
                         disable_symlinks: disable_symlinks.clone(),
                         limit_rate,
                         limit_rate_after,
@@ -234,31 +234,21 @@ pub(crate) fn parse_server_block(
             ("listen", Terminator::Semi) => {
                 saw_listen = true;
                 let parsed = parse_listen_range_args(&args[1..])?;
-                // nginx opens a UDP socket for `quic` (ngx_http_core_listen
-                // sets SOCK_DGRAM). ruxen has no HTTP/3, and a TCP socket in
-                // its place would serve plain HTTP where the config means
-                // QUIC only (#593): no socket at all. The usual
-                // `listen 443 ssl; listen 443 quic;` pair keeps its TLS one.
-                if parsed.iter().any(|l| l.quic) {
-                    let mut w = QUIC_LISTEN_IGNORED.to_string();
-                    if let Some(position) = lx.position() {
-                        w.push_str(&format!(" in {position}"));
+                // The same address + transport twice in one server is an error, as
+                // nginx's ngx_http_add_server (#564); `listen 443 ssl; listen 443 quic;`
+                // is one TCP and one UDP socket on the same port.
+                for l in &parsed {
+                    if listens
+                        .iter()
+                        .any(|o| o.addr == l.addr && o.unix == l.unix && o.quic == l.quic)
+                    {
+                        return Err(Error::DuplicateListen(match &l.unix {
+                            Some(path) => format!("unix:{}", path.display()),
+                            None => l.addr.to_string(),
+                        }));
                     }
-                    warnings.push(w);
-                } else {
-                    // The same address twice in one server is an error, as
-                    // nginx's ngx_http_add_server (#564); two servers on
-                    // one address are name-based virtual hosts.
-                    for l in &parsed {
-                        if listens.iter().any(|o| o.addr == l.addr && o.unix == l.unix) {
-                            return Err(Error::DuplicateListen(match &l.unix {
-                                Some(path) => format!("unix:{}", path.display()),
-                                None => l.addr.to_string(),
-                            }));
-                        }
-                    }
-                    listens.extend(parsed);
                 }
+                listens.extend(parsed);
             }
             ("ssl_certificate", Terminator::Semi) => {
                 saw_any_ssl_directive = true;
@@ -391,10 +381,14 @@ pub(crate) fn parse_server_block(
                     .get_or_insert_with(Vec::new)
                     .push((name.clone(), value.clone()));
             }
-            (
-                "ssl_buffer_size" | "ssl_dhparam" | "ssl_ecdh_curve" | "ssl_early_data",
-                Terminator::Semi,
-            ) => {
+            ("ssl_early_data", Terminator::Semi) => {
+                saw_any_ssl_directive = true;
+                if ssl_early_data.is_some() {
+                    return Err(Error::Duplicate("ssl_early_data"));
+                }
+                ssl_early_data = Some(parse_on_off_args(&args[1..], "ssl_early_data")?);
+            }
+            ("ssl_buffer_size" | "ssl_dhparam" | "ssl_ecdh_curve", Terminator::Semi) => {
                 saw_any_ssl_directive = true;
                 warn_ignored_tls_policy(&args, warnings);
                 // ssl_ecdh_curve says so in its warning already.
@@ -661,6 +655,9 @@ pub(crate) fn parse_server_block(
             (name, Terminator::Semi) if Http2Conf::takes(name) => {
                 http2_conf.parse(&args, warnings)?
             }
+            (name, Terminator::Semi) if Http3Conf::takes(name) => {
+                http3_conf.parse(lx, &args, lx.conf_prefix())?
+            }
             ("http2", Terminator::Semi) => {
                 if http2.is_some() {
                     return Err(Error::Duplicate("http2"));
@@ -841,7 +838,16 @@ pub(crate) fn parse_server_block(
                 | "ssl_reject_handshake"
                 | "ssl_certificate_compression"
                 | "ssl_certificate_cache"
-                | "ssl_conf_command",
+                | "ssl_conf_command"
+                | "http3"
+                | "http3_hq"
+                | "http3_max_concurrent_streams"
+                | "http3_stream_buffer_size"
+                | "quic_active_connection_id_limit"
+                | "quic_retry"
+                | "quic_gso"
+                | "quic_bpf"
+                | "quic_host_key",
                 _,
             ) => {
                 return Err(Error::WrongTerminator {

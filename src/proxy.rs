@@ -738,6 +738,7 @@ pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One header to write into the upstream request line block. Names are
 /// fixed bytes; values are owned (already-rendered).
+#[cfg(any(test, feature = "fuzzing"))]
 pub struct ProxyHeader<'a> {
     pub name: &'a [u8],
     pub value: &'a [u8],
@@ -770,6 +771,7 @@ pub fn build_request_bytes_with_headers(
 /// responsible for any `Connection:` header (no auto-injection here —
 /// nginx + the keepalive module manage Connection via `proxy_set_header`
 /// instead, and ruxen mirrors that). A `Host:` header MUST be present.
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn write_request(
     buf: &mut Vec<u8>,
     method_bytes: &[u8],
@@ -896,7 +898,7 @@ impl EarlyHints {
         let start = head.len();
         for line in fields.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let Some(colon) = line.iter().position(|&b| b == b':') else {
+            let Some(colon) = memchr::memchr(b':', line) else {
                 continue;
             };
             let name = trim_ascii(&line[..colon]);
@@ -3047,7 +3049,7 @@ fn client_head(
 ) -> Vec<u8> {
     let ranges = RangePolicy::new(plan, cached);
     *range_allow = ranges.allow;
-    let mut out = Vec::with_capacity(head.len() + 64 + body_len.unwrap_or(0));
+    let mut out = crate::worker::take_response_buf(head.len() + 64 + body_len.unwrap_or(0));
     out.extend_from_slice(b"HTTP/1.1");
     out.extend_from_slice(&head[8..first_line_end]);
     // nginx hides the upstream's `Server` and `Date`
@@ -3091,7 +3093,7 @@ fn client_head(
         if line.is_empty() {
             break;
         }
-        let colon = match line.iter().position(|&b| b == b':') {
+        let colon = match memchr::memchr(b':', line) {
             Some(p) => p,
             None => continue,
         };
@@ -3752,7 +3754,7 @@ fn upgraded(
         };
         let line = &accum[cursor..cursor + line_len];
         cursor += line_len + t;
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
+        let Some(colon) = memchr::memchr(b':', line) else {
             if line.is_empty() {
                 break;
             }
@@ -3801,13 +3803,131 @@ async fn send_body_file(
     send_timeout: Duration,
 ) -> Result<(), (UpstreamError, bool)> {
     use monoio::buf::IoBuf;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
+
+    // Zero-copy `send(MSG_MORE)` + `sendfile()` fast path on plain TCP upstreams (#289):
+    // avoids allocating a 65 KiB buffer, zeroing it, `pread`ing into userspace,
+    // and copying back into kernel sk_buffs via 32+ io_uring writes.
+    if let UpstreamIo::Plain(sock) = stream {
+        let sock_fd = sock.as_raw_fd();
+        let file_fd = file.file.as_raw_fd();
+        unsafe {
+            let fl = libc::fcntl(sock_fd, libc::F_GETFL);
+            if fl >= 0 && (fl & libc::O_NONBLOCK) == 0 {
+                let _ = libc::fcntl(sock_fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+        }
+        let mut head_sent = 0usize;
+        let mut first = true;
+        while head_sent < head.len() {
+            let flags = libc::MSG_DONTWAIT
+                | libc::MSG_NOSIGNAL
+                | if file.len > 0 { libc::MSG_MORE } else { 0 };
+            let rc = unsafe {
+                libc::send(
+                    sock_fd,
+                    head[head_sent..].as_ptr().cast(),
+                    head.len() - head_sent,
+                    flags,
+                )
+            };
+            if rc > 0 {
+                head_sent += rc as usize;
+                first = false;
+            } else if rc == 0 {
+                return Err((
+                    UpstreamError::SendFailed(std::io::ErrorKind::WriteZero.into()),
+                    first,
+                ));
+            } else {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => {
+                        let wait_res = timeout(send_timeout, sock.writable(false))
+                            .await
+                            .map_err(|_| (UpstreamError::TimedOut(Stage::SendingRequest), false))?;
+                        wait_res.map_err(|e| (UpstreamError::SendFailed(e), first))?;
+                    }
+                    _ => return Err((UpstreamError::SendFailed(err), first)),
+                }
+            }
+        }
+
+        let mut offset = 0u64;
+        let mut left = file.len;
+        let mut sendfile_fallback = false;
+        while left > 0 {
+            let chunk = left.min(0x7fff_f000) as usize;
+            let mut off = offset as libc::off_t;
+            let rc = unsafe { libc::sendfile(sock_fd, file_fd, &mut off, chunk) };
+            if rc > 0 {
+                first = false;
+                let sent = rc as u64;
+                offset += sent;
+                left -= sent;
+            } else if rc == 0 {
+                return Err((
+                    UpstreamError::SendFailed(std::io::ErrorKind::UnexpectedEof.into()),
+                    false,
+                ));
+            } else {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => {
+                        let wait_res = timeout(send_timeout, sock.writable(false))
+                            .await
+                            .map_err(|_| (UpstreamError::TimedOut(Stage::SendingRequest), false))?;
+                        wait_res.map_err(|e| (UpstreamError::SendFailed(e), false))?;
+                    }
+                    Some(libc::EINVAL | libc::ENOSYS) if offset == 0 => {
+                        sendfile_fallback = true;
+                        break;
+                    }
+                    _ => return Err((UpstreamError::SendFailed(err), first)),
+                }
+            }
+        }
+        if !sendfile_fallback {
+            return Ok(());
+        }
+        // Fallback when filesystem doesn't support `sendfile` (`head` already sent):
+        const PIECE: usize = 64 * 1024;
+        let mut buf = crate::worker::take_body_buffer(PIECE);
+        while left > 0 {
+            let want = left.min(PIECE as u64) as usize;
+            buf.resize(want, 0);
+            let n = file
+                .file
+                .read_at(&mut buf[..want], offset)
+                .map_err(|e| (UpstreamError::SendFailed(e), false))?;
+            if n == 0 {
+                return Err((
+                    UpstreamError::SendFailed(std::io::ErrorKind::UnexpectedEof.into()),
+                    false,
+                ));
+            }
+            let (res, returned) = timeout(send_timeout, stream.write_all(buf.slice(..n)))
+                .await
+                .map_err(|_| (UpstreamError::TimedOut(Stage::SendingRequest), false))?;
+            buf = returned.into_inner();
+            buf.clear();
+            res.map_err(|e| (UpstreamError::SendFailed(e), false))?;
+            left -= n as u64;
+            offset += n as u64;
+        }
+        drop(crate::worker::PooledBody(buf));
+        return Ok(());
+    }
+
     const PIECE: usize = 64 * 1024;
     // Positional reads from the start: each attempt re-sends the whole
     // body through the same descriptor.
     let mut offset = 0u64;
     let mut left = file.len;
-    let mut buf = Vec::with_capacity(head.len() + PIECE);
+    let mut buf = crate::worker::take_body_buffer(head.len() + PIECE);
     buf.extend_from_slice(&head);
     let mut first = true;
     while left > 0 || first {
@@ -3835,6 +3955,7 @@ async fn send_body_file(
         left -= n as u64;
         offset += n as u64;
     }
+    drop(crate::worker::PooledBody(buf));
     Ok(())
 }
 
@@ -4111,7 +4232,7 @@ fn u64_to_decimal(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
 /// read already looked at.
 pub(crate) fn find_head_end(buf: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
-    while let Some(p) = buf[i..].iter().position(|&b| b == b'\n') {
+    while let Some(p) = memchr::memchr(b'\n', &buf[i..]) {
         let lf = i + p;
         match buf.get(lf + 1) {
             Some(b'\n') => return Some((lf, 2)),
@@ -4130,15 +4251,12 @@ pub(crate) fn find_head_end(buf: &[u8], from: usize) -> Option<(usize, usize)> {
 /// every upstream head (#514).
 #[inline(always)]
 pub(crate) fn find_line_end(buf: &[u8]) -> Option<(usize, usize)> {
-    for (i, &b) in buf.iter().enumerate() {
-        if b == b'\n' {
-            if i > 0 && buf[i - 1] == b'\r' {
-                return Some((i - 1, 2));
-            }
-            return Some((i, 1));
-        }
+    let i = memchr::memchr(b'\n', buf)?;
+    if i > 0 && buf[i - 1] == b'\r' {
+        Some((i - 1, 2))
+    } else {
+        Some((i, 1))
     }
-    None
 }
 
 /// Where the header fields start: past the status line's terminator, or

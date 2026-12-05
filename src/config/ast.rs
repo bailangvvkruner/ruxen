@@ -684,6 +684,8 @@ pub struct HttpConfig {
     pub uses_stats: bool,
     /// A location uses `ruxen_metrics` (#481).
     pub uses_metrics: bool,
+    /// `$time_iso8601`, `$time_local`, or `$msec` appears in the config.
+    pub uses_wall_clock: bool,
     /// http-scope `client_body_temp_path`. `None`: a private directory per
     /// process.
     pub client_body_temp_path: Option<TempPath>,
@@ -695,6 +697,8 @@ pub struct HttpConfig {
     pub http2: Option<bool>,
     /// http-scope `http2_*` settings (#346).
     pub http2_conf: super::Http2Conf,
+    /// http-scope `http3*` / `quic_*` settings.
+    pub http3_conf: super::Http3Conf,
     /// http-scope `disable_symlinks`. `None`: off.
     pub disable_symlinks: Option<DisableSymlinks>,
     /// `limit_rate` / `limit_rate_after` (sizes, variables allowed).
@@ -905,9 +909,7 @@ pub struct Listen {
     /// `http2`: HTTP/2 on this address, the nginx 1.24 spelling of
     /// `http2 on` (#144).
     pub http2: bool,
-    /// `quic`: a UDP (QUIC, HTTP/3) socket in nginx. ruxen has no HTTP/3:
-    /// `parse_server_block` drops such a listen with a warning, so it never
-    /// becomes a TCP socket (#593).
+    /// `quic`: a UDP (QUIC, HTTP/3) socket.
     pub quic: bool,
     /// `proxy_protocol` — connections start with a PROXY protocol header.
     pub proxy_protocol: bool,
@@ -1024,6 +1026,8 @@ pub struct ServerSsl {
     /// `ssl_certificate_compression on|off` (nginx 1.29.1, #601), merged
     /// with http scope; off by default.
     pub certificate_compression: Option<bool>,
+    /// `ssl_early_data on|off`, merged with http scope; off by default.
+    pub early_data: Option<bool>,
     /// `ssl_verify_client` and what it checks with (#113), merged with
     /// http scope.
     pub client_verify: ClientVerifyConf,
@@ -1539,6 +1543,8 @@ pub struct Server {
     pub http2: Option<bool>,
     /// Server-scope `http2_*` settings; unset ones inherit from http.
     pub http2_conf: super::Http2Conf,
+    /// Server-scope `http3*` / `quic_*` settings; unset ones inherit from http.
+    pub http3_conf: super::Http3Conf,
     /// Server-scope `disable_symlinks`. `None` inherits from http.
     pub disable_symlinks: Option<DisableSymlinks>,
     /// `limit_rate` / `limit_rate_after` (sizes, variables allowed).
@@ -2883,6 +2889,8 @@ pub enum Variable {
     /// `r` if the TLS session was resumed, `.` for a fresh handshake or a
     /// plain-HTTP connection. Mirrors nginx's `$ssl_session_reused`.
     SslSessionReused,
+    /// `$ssl_early_data`: `1` while early data (0-RTT) is in use, else empty.
+    SslEarlyData,
     /// Session identifier. ruxen currently renders this empty; rustls does
     /// not expose a stable nginx-style session-id string through the API we use.
     SslSessionId,
@@ -3056,6 +3064,8 @@ pub enum Variable {
     ServerProtocol,
     /// `$http2`: `h2` for HTTP/2 over TLS, `h2c` over plain TCP, else empty.
     Http2,
+    /// `$http3`: `h3` on an HTTP/3 stream, else empty.
+    Http3,
     /// Unrecognized `$name`. Renders empty at runtime, matching nginx's
     /// lenient lookup: unknown variables don't fail the config.
     Unknown(String),

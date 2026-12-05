@@ -33,6 +33,35 @@ const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 
+thread_local! {
+    static PENDING_BUFS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+const PENDING_BUFS_KEPT: usize = 512;
+const PENDING_BUF_MAX_CAP: usize = 4096;
+
+#[inline]
+fn take_pending_buf() -> Vec<u8> {
+    PENDING_BUFS
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Vec::with_capacity(512))
+}
+
+#[inline]
+fn give_pending_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > PENDING_BUF_MAX_CAP {
+        return;
+    }
+    buf.clear();
+    let _ = PENDING_BUFS.try_with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < PENDING_BUFS_KEPT
+        {
+            pool.push(buf);
+        }
+    });
+}
+
 pub(crate) struct StreamIo {
     /// The request head, then the body bytes as `handle` reads them:
     /// `pending[pos..]` is still to be read.
@@ -106,7 +135,7 @@ impl StreamIo {
         let has_body = !body.is_end_stream();
         let length = parts.headers.contains_key(http::header::CONTENT_LENGTH);
         let chunked_in = has_body && !length;
-        let mut pending = Vec::with_capacity(512);
+        let mut pending = take_pending_buf();
         let (authority_mismatch, synthetic_lines) = request_head(parts, chunked_in, &mut pending);
         StreamIo {
             pending,
@@ -174,6 +203,17 @@ impl StreamIo {
         while !data.is_empty() {
             match &mut self.out {
                 Out::Head => {
+                    if self.head.is_empty() {
+                        if let Some(i) = find(data, b"\r\n\r\n") {
+                            let end = i + 4;
+                            let head_slice = &data[..end];
+                            data = &data[end..];
+                            self.send_head(head_slice)?;
+                            continue;
+                        }
+                        self.head.extend_from_slice(data);
+                        return Ok(());
+                    }
                     let from = self.head.len().saturating_sub(3);
                     self.head.extend_from_slice(data);
                     let Some(end) = find(&self.head[from..], b"\r\n\r\n").map(|i| from + i + 4)
@@ -183,7 +223,9 @@ impl StreamIo {
                     let rest_start = data.len() - (self.head.len() - end);
                     data = &data[rest_start..];
                     let head = std::mem::take(&mut self.head);
-                    self.send_head(&head[..end])?;
+                    let res = self.send_head(&head[..end]);
+                    give_pending_buf(head);
+                    res?;
                 }
                 Out::Length(left) => {
                     let k = (*left).min(data.len() as u64) as usize;
@@ -473,6 +515,8 @@ impl Drop for StreamIo {
     /// ends now; a response cut short (or none at all, `return 444`) resets
     /// the stream, as nginx does.
     fn drop(&mut self) {
+        give_pending_buf(std::mem::take(&mut self.pending));
+        give_pending_buf(std::mem::take(&mut self.head));
         if let Some(respond) = self.respond.get_mut().as_mut() {
             respond.send_reset(h2::Reason::INTERNAL_ERROR);
             return;
@@ -595,8 +639,9 @@ fn parse_head(head: &[u8]) -> io::Result<(u16, Fields<'_>)> {
     Ok((status, fields))
 }
 
+#[inline]
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 fn invalid(what: &str) -> io::Error {

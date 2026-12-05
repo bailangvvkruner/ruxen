@@ -857,16 +857,16 @@ fn parse_request_line(buf: &[u8], start: usize, h2: bool) -> LineParse {
             None => return target_refused(buf, i),
         },
     };
-    // The usual `HTTP/1.1\r\n` (or an HTTP/2 stream's `HTTP/2.0`) here,
-    // anything else the way nginx parses it.
+    // The usual `HTTP/1.1\r\n` (or an HTTP/2 / HTTP/3 stream's `HTTP/2.0`
+    // / `HTTP/3.0`) here, anything else the way nginx parses it.
     let i = version_start;
     let (http_11, next) = match buf.get(i..i + 10) {
         Some(v)
             if (&v[..7] == b"HTTP/1." && (v[7] == b'1' || v[7] == b'0')
-                || h2 && &v[..8] == b"HTTP/2.0")
+                || h2 && (&v[..8] == b"HTTP/2.0" || &v[..8] == b"HTTP/3.0"))
                 && &v[8..] == b"\r\n" =>
         {
-            (v[7] != b'0' || v[5] == b'2', i + 10)
+            (v[7] != b'0' || v[5] >= b'2', i + 10)
         }
         _ => match request_line_tail(buf, i, h2) {
             LineParse::Ok { next, http_11, .. } => (http_11, next),

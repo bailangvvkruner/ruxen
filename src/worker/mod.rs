@@ -52,6 +52,7 @@ mod client_watch;
 mod connection;
 pub(crate) mod gzip;
 pub(crate) mod h2;
+pub(crate) mod h3;
 mod handler;
 pub(crate) mod limit_conn;
 pub(crate) mod limit_req;
@@ -564,17 +565,21 @@ impl SpilledBody {
 pub(crate) const DEFAULT_CLIENT_MAX_BODY_SIZE: u64 = 1 << 20;
 
 thread_local! {
-    /// This worker's spare request-body buffers. A body buffer is sized to
-    /// the Content-Length (64 KiB for a 64 KiB POST); allocated and freed
-    /// per request, glibc's thread arenas give the pages back and fault
-    /// them in again on the next one, as the gzip buffers did (#289).
+    /// Small pooled buffers (`<= 16 KiB`) used by every proxied request's
+    /// upstream header block (`take_body_buffer(0)`) and small bodies.
+    static SMALL_BODY_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Larger request-body buffers (`16 KiB < cap <= 256 KiB`), e.g. 64 KiB
+    /// POSTs (#289), kept separate so bodiless `GET /proxy` requests don't
+    /// consume or dilute large body buffers.
     static BODY_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Buffers kept per worker, and the largest kept: an idle worker holds at
-/// most 16 × 256 KiB.
-const BODY_POOL_MAX: usize = 16;
+const SMALL_BODY_MAX: usize = 256;
+const SMALL_BODY_CUTOFF: usize = 16 * 1024;
+/// Large buffers kept per worker, and the largest kept (`64 × 256 KiB` ceiling).
+const BODY_POOL_MAX: usize = 64;
 const BODY_POOL_KEEP: usize = 256 * 1024;
 
 /// A request's `$request_id` when the config uses it (#487), else 0.
@@ -600,12 +605,22 @@ fn random_request_id() -> u128 {
     u128::from_ne_bytes(bytes)
 }
 
-/// An empty buffer with room for `capacity` bytes, from the pool if one is
-/// there.
+/// An empty buffer with room for `capacity` bytes, from the matching tier pool.
+#[inline]
 pub(crate) fn take_body_buffer(capacity: usize) -> Vec<u8> {
-    let mut buf = BODY_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-    buf.reserve(capacity);
-    buf
+    if capacity <= SMALL_BODY_CUTOFF {
+        let mut buf = SMALL_BODY_POOL
+            .with(|p| p.borrow_mut().pop())
+            .unwrap_or_else(|| Vec::with_capacity(capacity.max(512)));
+        buf.reserve(capacity);
+        buf
+    } else {
+        let mut buf = BODY_POOL
+            .with(|p| p.borrow_mut().pop())
+            .unwrap_or_else(|| Vec::with_capacity(capacity));
+        buf.reserve(capacity);
+        buf
+    }
 }
 
 /// A request body held in memory (or the upstream request built around
@@ -629,16 +644,28 @@ impl std::ops::Deref for PooledBody {
 impl Drop for PooledBody {
     fn drop(&mut self) {
         let mut buf = std::mem::take(&mut self.0);
-        if buf.capacity() == 0 || buf.capacity() > BODY_POOL_KEEP {
+        let cap = buf.capacity();
+        if cap == 0 || cap > BODY_POOL_KEEP {
             return;
         }
         buf.clear();
-        BODY_POOL.with(|p| {
-            let mut p = p.borrow_mut();
-            if p.len() < BODY_POOL_MAX {
-                p.push(buf);
-            }
-        });
+        if cap <= SMALL_BODY_CUTOFF {
+            let _ = SMALL_BODY_POOL.try_with(|p| {
+                if let Ok(mut p) = p.try_borrow_mut()
+                    && p.len() < SMALL_BODY_MAX
+                {
+                    p.push(buf);
+                }
+            });
+        } else {
+            let _ = BODY_POOL.try_with(|p| {
+                if let Ok(mut p) = p.try_borrow_mut()
+                    && p.len() < BODY_POOL_MAX
+                {
+                    p.push(buf);
+                }
+            });
+        }
     }
 }
 
@@ -664,6 +691,7 @@ pub(crate) struct BodySink<'t> {
     mem: Vec<u8>,
     buffer: usize,
     max: usize,
+    must_spill: bool,
     file: Option<SpilledBody>,
     len: u64,
     temp: &'t BodyTempDir,
@@ -681,14 +709,42 @@ impl<'t> BodySink<'t> {
     ) -> Self {
         let buffer = buffer.min(usize::MAX as u64) as usize;
         let max = max.min(usize::MAX as u64) as usize;
+        let must_spill = expected > max as u64;
         BodySink {
-            mem: take_body_buffer(expected.min(max as u64) as usize),
+            mem: if must_spill {
+                Vec::new()
+            } else {
+                take_body_buffer(expected.min(max as u64) as usize)
+            },
             buffer,
             max,
+            must_spill,
             file: None,
             len: 0,
             temp,
             persistent,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn must_spill(&self) -> bool {
+        self.must_spill && self.file.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn spilled_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.file.as_ref().map(|s| s.file.as_raw_fd())
+    }
+
+    #[inline]
+    pub(crate) fn advance_spilled_len(&mut self, n: u64) {
+        self.len += n;
+    }
+
+    pub(crate) fn discard_spilled(&self) {
+        if let Some(spilled) = &self.file {
+            spilled.discard();
         }
     }
 
@@ -698,7 +754,10 @@ impl<'t> BodySink<'t> {
 
     /// Append `data`; `false` if the temp file couldn't be written.
     pub(crate) fn extend(&mut self, data: &[u8]) -> bool {
-        if self.file.is_none() && self.mem.len() + data.len() > self.max && !self.spill() {
+        if self.file.is_none()
+            && ((self.must_spill && !data.is_empty()) || self.mem.len() + data.len() > self.max)
+            && !self.spill()
+        {
             return false;
         }
         let ok = match &self.file {
@@ -758,6 +817,9 @@ impl<'t> BodySink<'t> {
     /// the body can be spilled while one waits. Hand it back with
     /// `put_read_buf`.
     pub(crate) fn take_read_buf(&mut self) -> Option<(Vec<u8>, usize)> {
+        if self.must_spill {
+            return None;
+        }
         let end = self.mem.capacity().min(self.max);
         (self.file.is_none() && self.mem.len() < self.buffer && end > self.mem.len())
             .then(|| (std::mem::take(&mut self.mem), end))

@@ -280,15 +280,146 @@ pub(crate) fn strip_header_lines(response: Vec<u8>, name: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Insert rendered `add_header` lines between the final response header
-/// CRLF and the blank line separator. Operates on fully-formed response
-/// bytes so every response builder (file, return, redirect, error prebuilts)
-/// gets the same treatment without touching its body-build code.
-///
-/// Semantics: we splice at the CRLF *before* the blank line, so every
-/// existing header is preserved in order and the new headers trail them —
-/// same as how nginx's header filter runs after the content handler has
-/// populated `r->headers_out`.
+// Reusable per-worker scratch buffers for `add_header` rendering & splicing.
+thread_local! {
+    static ADD_HEADER_SCRATCH: RefCell<(Vec<u8>, Vec<u8>, Vec<u8>)> =
+        RefCell::new((Vec::with_capacity(256), Vec::with_capacity(64), Vec::with_capacity(256)));
+}
+
+#[inline]
+fn headers_read_sent_http(headers: &[PreparedAddHeader]) -> bool {
+    headers.iter().any(|h| {
+        h.value.iter().any(|p| {
+            matches!(
+                p,
+                PreparedValuePart::Var(Variable::SentHttp(_) | Variable::Unknown(_))
+            )
+        })
+    })
+}
+
+/// Fast path for `Response::Prebuilt` with dynamic `add_header` directives:
+/// renders into thread-local scratch; if every header rendered empty (e.g.
+/// `add_header X-Early-Data $ssl_early_data always` on a 1-RTT request),
+/// returns `Response::Prebuilt(bytes)` with zero allocations and zero copies.
+/// Otherwise builds into a pooled `take_buf` response buffer.
+pub(crate) fn inject_add_headers_prebuilt(
+    bytes: &'static [u8],
+    headers: &[PreparedAddHeader],
+    ctx: &RenderCtx<'_>,
+) -> Response {
+    if headers.is_empty() {
+        return Response::Prebuilt(bytes);
+    }
+    let sep_pos = memchr::memmem::find(bytes, b"\r\n\r\n");
+    let need_sent_view = headers.len() > 1 && headers_read_sent_http(headers);
+
+    ADD_HEADER_SCRATCH.with(|cell| {
+        let (insert, rendered, sent_view) = &mut *cell.borrow_mut();
+        insert.clear();
+        let mut rewrite_last_modified = false;
+        let mut rewrite_etag = false;
+        if need_sent_view {
+            sent_view.clear();
+            match sep_pos {
+                Some(p) => sent_view.extend_from_slice(&bytes[..p + 2]),
+                None => sent_view.extend_from_slice(bytes),
+            }
+        }
+        let base_sent = match sep_pos {
+            Some(p) => &bytes[..p + 2],
+            None => bytes,
+        };
+
+        for h in headers {
+            if !h.always && !add_header_status_eligible(ctx.status) {
+                continue;
+            }
+            let is_last_modified = h.name.eq_ignore_ascii_case(b"Last-Modified");
+            let is_etag = h.name.eq_ignore_ascii_case(b"ETag");
+            if is_last_modified {
+                rewrite_last_modified = true;
+            }
+            if is_etag {
+                rewrite_etag = true;
+            }
+            rendered.clear();
+            {
+                let mut local_ctx = *ctx;
+                local_ctx.sent_headers = if need_sent_view {
+                    sent_view.as_slice()
+                } else {
+                    base_sent
+                };
+                render_parts(h.value, &local_ctx, rendered);
+            }
+            http::make_header_value_safe(rendered);
+            if is_last_modified && rendered.is_empty() {
+                continue;
+            }
+            if is_etag {
+                let cleaned_ins = strip_inserted_lines(std::mem::take(insert), b"ETag");
+                *insert = cleaned_ins;
+                if need_sent_view {
+                    let cleaned_sv = strip_header_lines(std::mem::take(sent_view), b"ETag");
+                    *sent_view = cleaned_sv;
+                }
+            }
+            if rendered.is_empty() {
+                continue;
+            }
+            insert.extend_from_slice(h.name);
+            insert.extend_from_slice(b": ");
+            insert.extend_from_slice(rendered);
+            insert.extend_from_slice(b"\r\n");
+            if need_sent_view {
+                sent_view.extend_from_slice(h.name);
+                sent_view.extend_from_slice(b": ");
+                sent_view.extend_from_slice(rendered);
+                sent_view.extend_from_slice(b"\r\n");
+            }
+        }
+
+        if !rewrite_last_modified && !rewrite_etag && insert.is_empty() {
+            return Response::Prebuilt(bytes);
+        }
+
+        if rewrite_last_modified || rewrite_etag {
+            let mut owned = take_buf(bytes.len() + insert.len());
+            owned.extend_from_slice(bytes);
+            if rewrite_last_modified {
+                owned = strip_header_lines(owned, b"Last-Modified");
+            }
+            if rewrite_etag {
+                owned = strip_header_lines(owned, b"ETag");
+            }
+            if insert.is_empty() {
+                return Response::Owned(owned);
+            }
+            let Some(sep) = memchr::memmem::find(&owned, b"\r\n\r\n") else {
+                return Response::Owned(owned);
+            };
+            let split = sep + 2;
+            let mut out = take_buf(owned.len() + insert.len());
+            out.extend_from_slice(&owned[..split]);
+            out.extend_from_slice(insert);
+            out.extend_from_slice(&owned[split..]);
+            give_buf(owned);
+            return Response::Owned(out);
+        }
+
+        let Some(sep) = sep_pos else {
+            return Response::Prebuilt(bytes);
+        };
+        let split = sep + 2;
+        let mut out = take_buf(bytes.len() + insert.len());
+        out.extend_from_slice(&bytes[..split]);
+        out.extend_from_slice(insert);
+        out.extend_from_slice(&bytes[split..]);
+        Response::Owned(out)
+    })
+}
+
 pub(crate) fn inject_add_headers(
     mut response: Vec<u8>,
     headers: &[PreparedAddHeader],
@@ -297,113 +428,104 @@ pub(crate) fn inject_add_headers(
     if headers.is_empty() {
         return response;
     }
+    let sep_pos = memchr::memmem::find(&response, b"\r\n\r\n");
+    let need_sent_view = headers.len() > 1 && headers_read_sent_http(headers);
 
-    // Build the insertion bytes incrementally so each `add_header`'s
-    // `$sent_http_*` lookup sees headers added by earlier directives in the
-    // same location. Mirrors nginx's headers filter, where `r->headers_out`
-    // is updated in-place as it walks the array.
-    let mut insert = Vec::with_capacity(headers.len() * 64);
-    let mut rewrite_last_modified = false;
-    let mut rewrite_etag = false;
-    let render_ctx = *ctx;
-    // Effective response view used by `$sent_http_*`: starts as the base
-    // response and grows as we render each `add_header`. We insert at the
-    // same `\r\n\r\n` boundary at the end, so the view we expose to the
-    // renderer must drop the trailing empty-line CRLF and instead end with
-    // the most recently appended header's CRLF (so the value-scanner finds
-    // it on the line walk).
-    let sep_pos = response.windows(4).position(|w| w == b"\r\n\r\n");
-    let mut sent_view: Vec<u8> = match sep_pos {
-        // Keep the trailing `\r\n` of the last existing header so the
-        // scanner's "split on `\n`" loop yields it; trim only the empty
-        // line that ends the headers section.
-        Some(p) => response[..p + 2].to_vec(),
-        None => response.clone(),
-    };
-    for h in headers {
-        if !h.always && !add_header_status_eligible(render_ctx.status) {
-            continue;
+    ADD_HEADER_SCRATCH.with(|cell| {
+        let (insert, rendered, sent_view) = &mut *cell.borrow_mut();
+        insert.clear();
+        let mut rewrite_last_modified = false;
+        let mut rewrite_etag = false;
+        let render_ctx = *ctx;
+        if need_sent_view {
+            sent_view.clear();
+            match sep_pos {
+                Some(p) => sent_view.extend_from_slice(&response[..p + 2]),
+                None => sent_view.extend_from_slice(&response),
+            }
         }
-        let is_last_modified = h.name.eq_ignore_ascii_case(b"Last-Modified");
-        let is_etag = h.name.eq_ignore_ascii_case(b"ETag");
-        if is_last_modified {
-            // nginx has a special-case here: `add_header Last-Modified ...`
-            // overrides/suppresses the builtin static-file Last-Modified
-            // header instead of creating duplicates.
-            rewrite_last_modified = true;
-        }
-        if is_etag {
-            // nginx's `ngx_http_set_response_header` for ETag replaces (not
-            // appends). An empty value removes the header outright.
-            rewrite_etag = true;
-        }
+        for h in headers {
+            if !h.always && !add_header_status_eligible(render_ctx.status) {
+                continue;
+            }
+            let is_last_modified = h.name.eq_ignore_ascii_case(b"Last-Modified");
+            let is_etag = h.name.eq_ignore_ascii_case(b"ETag");
+            if is_last_modified {
+                rewrite_last_modified = true;
+            }
+            if is_etag {
+                rewrite_etag = true;
+            }
 
-        // Re-borrow `sent_view` afresh on each iteration; we need to mutate
-        // it after rendering, which would otherwise overlap.
-        let mut rendered = Vec::with_capacity(64);
-        {
-            let mut local_ctx = render_ctx;
-            local_ctx.sent_headers = sent_view.as_slice();
-            render_parts(h.value, &local_ctx, &mut rendered);
-        }
-        http::make_header_value_safe(&mut rendered);
-        if is_last_modified && rendered.is_empty() {
-            // Explicit empty value means "suppress Last-Modified entirely".
-            continue;
-        }
-        if is_etag {
-            // Replace-or-clear semantics: drop any prior ETag from both
-            // the staged insert buffer and the visible-headers view.
-            insert = strip_inserted_lines(insert, b"ETag");
-            sent_view = strip_header_lines(sent_view, b"ETag");
-        }
-        if is_etag && rendered.is_empty() {
-            continue;
-        }
-        // nginx's headers filter (`ngx_http_headers_filter_module.c::
-        // ngx_http_add_header`) skips entries whose rendered value is
-        // empty — emitting `X-Foo: \r\n` is a wire-level oddity and
-        // multiple test cases (e.g. http_request_port.t with
-        // `add_header X-Port $is_request_port$request_port;`) rely on
-        // the empty header just disappearing when the variable is empty.
-        if rendered.is_empty() {
-            continue;
-        }
+            rendered.clear();
+            {
+                let mut local_ctx = render_ctx;
+                local_ctx.sent_headers = if need_sent_view {
+                    sent_view.as_slice()
+                } else {
+                    match sep_pos {
+                        Some(p) => &response[..p + 2],
+                        None => &response[..],
+                    }
+                };
+                render_parts(h.value, &local_ctx, rendered);
+            }
+            http::make_header_value_safe(rendered);
+            if is_last_modified && rendered.is_empty() {
+                continue;
+            }
+            if is_etag {
+                let cleaned_ins = strip_inserted_lines(std::mem::take(insert), b"ETag");
+                *insert = cleaned_ins;
+                if need_sent_view {
+                    let cleaned_sv = strip_header_lines(std::mem::take(sent_view), b"ETag");
+                    *sent_view = cleaned_sv;
+                }
+            }
+            if is_etag && rendered.is_empty() {
+                continue;
+            }
+            if rendered.is_empty() {
+                continue;
+            }
 
-        insert.extend_from_slice(h.name);
-        insert.extend_from_slice(b": ");
-        insert.extend_from_slice(&rendered);
-        insert.extend_from_slice(b"\r\n");
-        // Mirror the same line into `sent_view` so subsequent
-        // `$sent_http_*` lookups can see it.
-        sent_view.extend_from_slice(h.name);
-        sent_view.extend_from_slice(b": ");
-        sent_view.extend_from_slice(&rendered);
-        sent_view.extend_from_slice(b"\r\n");
-    }
-    if rewrite_last_modified {
-        response = strip_header_lines(response, b"Last-Modified");
-    }
-    if rewrite_etag {
-        response = strip_header_lines(response, b"ETag");
-    }
-    if insert.is_empty() {
-        return response;
-    }
-    let Some(sep) = response.windows(4).position(|w| w == b"\r\n\r\n") else {
-        // Not a well-formed response; leave it alone rather than corrupt it.
-        return response;
-    };
+            insert.extend_from_slice(h.name);
+            insert.extend_from_slice(b": ");
+            insert.extend_from_slice(rendered);
+            insert.extend_from_slice(b"\r\n");
+            if need_sent_view {
+                sent_view.extend_from_slice(h.name);
+                sent_view.extend_from_slice(b": ");
+                sent_view.extend_from_slice(rendered);
+                sent_view.extend_from_slice(b"\r\n");
+            }
+        }
+        if rewrite_last_modified {
+            response = strip_header_lines(response, b"Last-Modified");
+        }
+        if rewrite_etag {
+            response = strip_header_lines(response, b"ETag");
+        }
+        if insert.is_empty() {
+            return response;
+        }
+        let sep = if rewrite_last_modified || rewrite_etag {
+            memchr::memmem::find(&response, b"\r\n\r\n")
+        } else {
+            sep_pos
+        };
+        let Some(sep) = sep else {
+            return response;
+        };
 
-    // `sep` points at the first byte of `\r\n\r\n`. Split point is `sep + 2`:
-    // that's immediately after the last header's closing CRLF, before the
-    // empty-line CRLF that ends the header section.
-    let split = sep + 2;
-    let mut out = Vec::with_capacity(response.len() + insert.len());
-    out.extend_from_slice(&response[..split]);
-    out.extend_from_slice(&insert);
-    out.extend_from_slice(&response[split..]);
-    out
+        let split = sep + 2;
+        let mut out = take_buf(response.len() + insert.len());
+        out.extend_from_slice(&response[..split]);
+        out.extend_from_slice(insert);
+        out.extend_from_slice(&response[split..]);
+        give_buf(response);
+        out
+    })
 }
 
 /// Status codes for which the headers filter applies `expires` (and only

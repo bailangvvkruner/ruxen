@@ -122,6 +122,17 @@ pub trait ConnIo: AsyncReadRent + monoio::io::AsyncWriteRent + crate::duplex::Du
     /// path, which writes to the fd directly.
     async fn wait_writable(&self) -> std::io::Result<()>;
 
+    /// Raw plain-TCP socket fd for inbound zero-copy `splice()` into a temp
+    /// file (`None` on TLS, kTLS, HTTP/2, HTTP/3).
+    fn plain_socket_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        None
+    }
+
+    /// Wait until the plain socket becomes readable for `splice()`.
+    async fn wait_readable(&self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     /// `read` for request body bytes, which go on at once: plain TCP reads
     /// them now (`recv_now`).
     async fn read_now<T: IoBufMut>(&mut self, buf: T) -> monoio::BufResult<usize, T> {
@@ -282,6 +293,15 @@ impl ConnIo for TcpStream {
         self.writable(false).await
     }
 
+    fn plain_socket_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        Some(self.as_raw_fd())
+    }
+
+    async fn wait_readable(&self) -> std::io::Result<()> {
+        self.readable(false).await
+    }
+
     fn peek_ready(&self, dst: &mut [u8]) -> usize {
         use std::os::unix::io::AsRawFd;
         // SAFETY: `dst` is valid for `dst.len()` bytes of writes.
@@ -373,6 +393,9 @@ impl ConnIo for crate::tls::ServerTlsStream<TcpStream> {
         fresh: bool,
         timers: &mut ConnTimers<'_>,
     ) -> (IdleRead, Vec<u8>) {
+        if !fresh {
+            self.refresh_early_data_flag();
+        }
         if self.has_buffered_input() {
             let next = if fresh || idle.min.is_some() || !state.is_shutting_down() {
                 IdleRead::Ready
@@ -1865,12 +1888,51 @@ pub(crate) enum BodyCut {
     Failed,
 }
 
+thread_local! {
+    /// Worker-local nonblocking kernel pipe `(read_fd, write_fd)` used by
+    /// `read_body_past_buffer` to `splice()` large plain-TCP request bodies
+    /// directly from the socket sk_buff into the temp file without copying
+    /// bytes through userspace (#289).
+    static SPLICE_PIPE: RefCell<Option<(std::os::fd::RawFd, std::os::fd::RawFd)>> =
+        const { RefCell::new(None) };
+}
+
+const SPLICE_CHUNK_MAX: usize = 256 * 1024;
+
+fn get_or_open_splice_pipe() -> Option<(std::os::fd::RawFd, std::os::fd::RawFd)> {
+    SPLICE_PIPE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(pair) = *slot {
+            return Some(pair);
+        }
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc != 0 {
+            return None;
+        }
+        unsafe {
+            let _ = libc::fcntl(fds[1], libc::F_SETPIPE_SZ, SPLICE_CHUNK_MAX as libc::c_int);
+        }
+        let pair = (fds[0], fds[1]);
+        *slot = Some(pair);
+        Some(pair)
+    })
+}
+
+fn reset_splice_pipe() {
+    SPLICE_PIPE.with(|cell| {
+        if let Some((r, w)) = cell.borrow_mut().take() {
+            unsafe {
+                libc::close(r);
+                libc::close(w);
+            }
+        }
+    });
+}
+
 /// The rest of a body that has grown past `client_body_buffer_size`
-/// (`buffer`), through a pooled read buffer of that size, as nginx reuses
-/// its body buffer (#289). It stays in memory while it arrives within
-/// `BODY_IN_MEMORY_FOR` of `started`, and moves to the temp file when that
-/// passes. Apart from `handle`'s in-place reads, and boxed there, so this
-/// timer and `select!` don't weigh on every request's future.
+/// (`buffer`), through `splice()` into the temp file on plain TCP or a pooled
+/// read buffer (#289).
 #[cold]
 pub(crate) async fn read_body_past_buffer<S: ConnIo>(
     stream: &mut S,
@@ -1884,10 +1946,90 @@ pub(crate) async fn read_body_past_buffer<S: ConnIo>(
     use monoio::buf::IoBufMut;
     let chunk_size = (buffer as usize).clamp(4096, 64 * 1024);
     let mut spill_timer = std::pin::pin!(monoio::time::sleep_until(started + BODY_IN_MEMORY_FOR));
-    let mut chunk = super::take_body_buffer(chunk_size);
+    if sink.must_spill() && !sink.spill() {
+        return Err(BodyCut::Failed);
+    }
+    let mut splice_supported = stream.plain_socket_fd().is_some();
+    let mut chunk = Vec::new();
     let ok = loop {
         if sink.len() >= cl {
             break Ok(());
+        }
+        // Zero-copy kernel `splice(sock -> pipe -> temp_file)` fast path once spilled on plain TCP.
+        if splice_supported
+            && let (Some(sock_fd), Some(file_fd)) = (stream.plain_socket_fd(), sink.spilled_fd())
+            && let Some((pipe_r, pipe_w)) = get_or_open_splice_pipe()
+        {
+            let want = (cl - sink.len()).min(SPLICE_CHUNK_MAX as u64) as usize;
+            let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
+            let rc = unsafe {
+                libc::splice(
+                    sock_fd,
+                    std::ptr::null_mut(),
+                    pipe_w,
+                    std::ptr::null_mut(),
+                    want,
+                    flags,
+                )
+            };
+            if rc > 0 {
+                let mut rem = rc as usize;
+                let mut write_failed = false;
+                while rem > 0 {
+                    let w = unsafe {
+                        libc::splice(
+                            pipe_r,
+                            std::ptr::null_mut(),
+                            file_fd,
+                            std::ptr::null_mut(),
+                            rem,
+                            flags,
+                        )
+                    };
+                    if w > 0 {
+                        rem -= w as usize;
+                        sink.advance_spilled_len(w as u64);
+                    } else if w < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    } else {
+                        write_failed = true;
+                        break;
+                    }
+                }
+                if write_failed {
+                    reset_splice_pipe();
+                    sink.discard_spilled();
+                    break Err(BodyCut::Failed);
+                }
+                continue;
+            } else if rc == 0 {
+                break Err(BodyCut::Closed);
+            } else {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => {
+                        match with_timeout(timer.as_mut(), read_timeout, stream.wait_readable())
+                            .await
+                        {
+                            Some(Ok(())) => continue,
+                            Some(Err(_)) => break Err(BodyCut::Closed),
+                            None => break Err(BodyCut::TimedOut),
+                        }
+                    }
+                    Some(libc::EINVAL | libc::ENOSYS) => {
+                        splice_supported = false;
+                    }
+                    _ => break Err(BodyCut::Closed),
+                }
+            }
+        }
+
+        if chunk.capacity() < chunk_size {
+            drop(super::PooledBody(std::mem::take(&mut chunk)));
+            chunk = super::take_body_buffer(chunk_size);
         }
         let want = (cl - sink.len()).min(chunk_size as u64) as usize;
         chunk.clear();

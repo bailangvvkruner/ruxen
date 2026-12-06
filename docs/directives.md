@@ -11,7 +11,7 @@ does with it. Rendered by `scripts/directives.py` from a build of ruxen: where
 - **refused**: known, but refused at load, since ignoring it would be unsafe.
 - **no**: `unknown directive`; the configuration doesn't load.
 
-Of 564 directives: 213 implemented, 16 accepted with a difference, 62 accepted with no effect, 0 refused, 273 unknown.
+Of 564 directives: 214 implemented, 15 accepted with a difference, 62 accepted with no effect, 0 refused, 273 unknown.
 
 `ruxen --compat -c nginx.conf` checks a whole configuration against this.
 
@@ -622,7 +622,7 @@ Not supported: `slice`.
 | `ssl_stapling_file` | yes | http, server |  |
 | `ssl_stapling_responder` | yes | http, server |  |
 | `ssl_stapling_verify` | yes | http, server |  |
-| `ssl_early_data` | accepted, differs | http, server | TLS 1.3 early data is not accepted |
+| `ssl_early_data` | yes | http, server |  |
 | `ssl_conf_command` | yes | http, server |  |
 | `ssl_reject_handshake` | yes | http, server |  |
 

@@ -2,11 +2,13 @@
 
 **An nginx-compatible HTTP server and reverse proxy written from scratch in Rust.**
 
-ruxen takes an nginx configuration and serves it the way nginx would: TLS termination, reverse proxying with caching, and static files, over HTTP/1.1 and HTTP/2. It reimplements nginx's architecture and configuration semantics in idiomatic Rust instead of translating the C code line by line.
+ruxen takes an nginx configuration and serves it the way nginx would: TLS termination, reverse proxying with caching, and static files, over HTTP/1.1, HTTP/2 and HTTP/3. It reimplements nginx's architecture and configuration semantics in idiomatic Rust instead of translating the C code line by line.
 
 It is Linux-only and thread-per-core, on [monoio](https://github.com/bytedance/monoio) with `io_uring`, and on epoll where `io_uring` is unavailable.
 
 ruxen covers a subset of nginx, not all of it (see [What works](#what-works) and [Limitations](#limitations)); `ruxen --compat` tells you whether your configuration is in that subset. It is pre-1.0, so the supported surface still grows from release to release.
+
+中文文档：[`README.zh-CN.md`](README.zh-CN.md)。
 
 ## Why ruxen?
 
@@ -25,12 +27,12 @@ See [`DESIGN.md`](DESIGN.md) for the architecture notes and the reasoning behind
 Version 0.2.3. In short:
 
 - Linux only, x86_64 and aarch64
-- HTTP/1.1, and HTTP/2 for clients (`http2 on`; over TLS through ALPN, and cleartext with prior knowledge)
+- HTTP/1.1, HTTP/2 for clients (`http2 on`; over TLS through ALPN, and cleartext with prior knowledge), and HTTP/3 over QUIC (`listen … quic`, `http3 on`)
 - thread-per-core workers on `io_uring` via monoio, epoll where `io_uring` is unavailable
 - a hand-written HTTP/1.1 parser
 - nginx-style configuration, checked against your own with `--compat`
 - static files, reverse proxying with upstreams, WebSocket tunnels and a proxy cache
-- TLS 1.2/1.3 termination via rustls
+- TLS 1.2/1.3 termination via rustls, with TLS 1.3 0-RTT (`ssl_early_data on`) over TCP and QUIC, and optional kernel TLS (`ssl_conf_command Options KTLS`)
 - configuration reload without dropping connections (`SIGHUP`, `-s reload`)
 - no dynamic modules
 
@@ -156,11 +158,11 @@ ruxen --compat -c /etc/nginx/nginx.conf
 ```text
 ruxen 0.2.3: checking /etc/nginx/nginx.conf
 /etc/nginx/sites-enabled/app:14: unsupported: fastcgi_pass unix:/run/php/php-fpm.sock — unknown directive in a location block (FastCGI isn't in ruxen: README, Limitations)
-/etc/nginx/nginx.conf:41: differs: ssl_early_data on — TLS 1.3 early data is not accepted
+/etc/nginx/nginx.conf:52: differs: http3_hq on — HTTP/0.9 over QUIC (hq-interop) is not served; HTTP/3 (h3) is
 -: differs: "ssl_protocols": TLSv1, TLSv1.1 not supported and ignored, rustls speaks TLSv1.2 and TLSv1.3 only
 ignored: 2 tuning directives with no effect in ruxen: tcp_nopush, types_hash_max_size
 what to do: https://github.com/gvozdetsky/ruxen/blob/v0.2.3/docs/migrating.md#fastcgi-uwsgi-scgi-memcached
-what to do: https://github.com/gvozdetsky/ruxen/blob/v0.2.3/docs/migrating.md#ssl_early_data-on
+what to do: https://github.com/gvozdetsky/ruxen/blob/v0.2.3/docs/migrating.md#http3-and-quic
 what to do: https://github.com/gvozdetsky/ruxen/blob/v0.2.3/docs/migrating.md#ssl_protocols
 ruxen does not start with this configuration: 1 unsupported, 2 behaving differently
 ```

@@ -458,7 +458,21 @@ snapshot), `src/tls_stream.rs` (rustls ↔ monoio stream adapter) and
   `ServerSessionMemoryCache` (4096 entries) shared by all workers, with
   `ssl_session_timeout` enforced on lookup. `ssl_session_tickets` is on
   by default. A `shared:` cache is kept across a reload, not a restart.
-  0-RTT isn't implemented yet (README, Limitations).
+
+- **TLS 1.3 0-RTT (#673 companion, `ssl_early_data`).** `ssl_early_data
+  on` lets rustls send `send_half_rtt_data`, and `tls.rs`'s
+  `early_data: Option<...>` drives `$ssl_early_data` (`"1"` while early
+  data is in use, empty otherwise) as `ngx_ssl_get_early_data` does. Both
+  transports use it: TCP through `tls_stream`, and QUIC through quinn's
+  `has_0rtt()` (`worker/h3/mod.rs` marks a stream `stream_is_0rtt` from
+  the `early_streams` set). Anti-replay is `tls_session::ReplayCache`, a
+  64-shard set of each ticket's 64-bit nonce: a ticket is single-use,
+  the shards are shared by all workers and survive a reload. What is
+  not done: nginx's `ssl_early_data` on a server whose `ssl_protocols`
+  excludes TLS 1.3 (there is nothing to configure, rustls only offers
+  1.3 early data where 1.3 is on). ALPN/HTTP-3 also matters: `listen …
+  quic` reaches 0-RTT through quinn, so a server that serves both has
+  to turn `ssl_early_data` on once for both, as in nginx.
 - **Session ticket keys are nginx's (#140).** `tls_ticket::NginxTicketer`
   builds tickets in the layout OpenSSL uses for nginx's key callback
   (`key name | IV | AES-CBC | HMAC-SHA256`), so the key name is visible.
@@ -560,8 +574,7 @@ snapshot), `src/tls_stream.rs` (rustls ↔ monoio stream adapter) and
   chunk), the oldest dropped when full, kept across a reload. A resumed
   session is checked again, as in nginx. Contexts without `ssl_ocsp` pay
   one comparison after the handshake.
-- **`$ssl_session_id` is ruxen's id for the session, not the wire bytes.**
-  rustls exposes neither the TLS 1.2 session ID nor the TLS 1.3 ticket.
+- **`$ssl_session_id` is ruxen's id for the session, not the wire bytes.**  rustls exposes neither the TLS 1.2 session ID nor the TLS 1.3 ticket.
   When the variable is used and the listen resumes sessions, a full
   handshake draws 32 random bytes. They are stored in the session as
   rustls resumption data (`set_resumption_data`), and a TLS 1.3

@@ -41,6 +41,24 @@ are ordinary issues: use the *nginx/ruxen behave differently* template.
 
 Fixes go into the latest release only (currently `0.2.x`).
 
+## Supply chain
+
+Both lock files (`Cargo.lock`, `fuzz/Cargo.lock`) are checked against the
+RustSec advisory database by `cargo-deny` on every change and daily
+(`.github/workflows/deny.yml`); `deny.toml` lists the four Linux targets ruxen
+ships and records why any advisory is ignored. Two "unmaintained" notices are
+waived there, both entering only through `monoio`, with the reason and the
+upgrade that removes them. `ring` is not in any of the four target graphs.
+
+To check a checkout by hand, without `cargo-deny`:
+
+```bash
+cargo deny check advisories
+```
+
+A new advisory that is not in `deny.toml` fails that job, so it is worth
+watching: an advisory lands without any ruxen commit at all.
+
 ## Disclosure
 
 Once a fix is released, the advisory is published and the release notes have a
